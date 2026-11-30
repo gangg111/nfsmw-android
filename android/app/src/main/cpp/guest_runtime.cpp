@@ -330,6 +330,93 @@ uint32_t d3dToken{};
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
+#ifdef NFS_HOST_DIVERGENCE
+#include <dlfcn.h>
+// Host-divergence detector (CMakeLists.txt, NFS_HOST_DIVERGENCE): the lifted code
+// calls these sanitizer handlers (minimal runtime, our own definitions) for each
+// out-of-range float->int conversion, where ARM64 and x86 give different results.
+// Hits are counted per call site (return address) and logged as offsets in this
+// library, with the guest function that was current, for
+// scripts/host_divergence_sites.py. Lock-free: guest threads and the audio
+// callback may run lifted code.
+namespace host_divergence {
+constexpr size_t slots=1024;
+std::atomic<uintptr_t> site[slots];
+std::atomic<uint32_t> hits[slots],function[slots];
+std::atomic<uint32_t> dropped{0};
+uint32_t reported[slots];
+void record(uintptr_t pc){
+    size_t first=(pc>>2)%slots;
+    for(size_t probe=0;probe<slots;++probe){
+        size_t i=(first+probe)%slots;uintptr_t current=site[i].load(std::memory_order_acquire);
+        if(!current){uintptr_t expected=0;
+            if(site[i].compare_exchange_strong(expected,pc,std::memory_order_acq_rel)){function[i].store(g_cur_func,std::memory_order_relaxed);current=pc;}
+            else current=expected;}
+        if(current==pc){hits[i].fetch_add(1,std::memory_order_relaxed);return;}
+    }
+    dropped.fetch_add(1,std::memory_order_relaxed);
+}
+// Sites with new hits since the last report: "lib+offset hits=total new=..".
+void report(){
+    Dl_info self{};if(!dladdr(reinterpret_cast<void*>(&report),&self))return;
+    uintptr_t base=reinterpret_cast<uintptr_t>(self.dli_fbase);
+    for(size_t i=0;i<slots;++i){uint32_t total=hits[i].load(std::memory_order_relaxed);
+        if(total==reported[i])continue;
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSMW","Host divergence float-cast-overflow site=+0x%zx func=%08x hits=%u new=%u",
+            size_t(site[i].load()-base),function[i].load(std::memory_order_relaxed),total,total-reported[i]);
+        reported[i]=total;}
+    if(uint32_t lost=dropped.exchange(0))NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSMW","Host divergence: %u hits beyond the site table",lost);
+}
+}
+extern "C" __attribute__((noinline,used,visibility("default"))) void __ubsan_handle_float_cast_overflow_minimal(){
+    host_divergence::record(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));}
+extern "C" __attribute__((noinline,used,visibility("default"))) void __ubsan_handle_float_cast_overflow_minimal_abort(){
+    host_divergence::record(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));}
+#endif
+// Bridge profile (flag file /sdcard/nfsmw/bridge_profile, read once at start):
+// every D3D9/D3DX call is timed, including what DXVK does inside it, and every
+// 120 frames the most expensive methods are logged per frame, with the frame's
+// own work time (game code + bridge, without the pacer's wait). Tokens:
+// 0x7e000000 + kind*0x1000 + method*16 (D3D9), 0x7d800000 + ... (D3DX).
+// Layout of struct d3dx_native_profile (d3dx_native/d3dx9_private.h).
+extern "C" struct D3dxNativeProfile{
+    int enabled;
+    unsigned long long deviceCalls,deviceNs,constantCalls,constantNs,preshaderRuns,preshaderNs,preshaderInstructions,setConstantsCalls,setConstantsNs;
+    unsigned long long commits,emptyCommits,statesVisited,inputsScanned,constsScanned;
+} d3dx_native_profile;
+namespace bridge_profile {
+bool enabled(){static const bool on=access("/sdcard/nfsmw/bridge_profile",F_OK)==0;if(on)d3dx_native_profile.enabled=1;return on;}
+struct Entry{uint64_t calls=0,ns=0;};
+Entry entries[8192];
+uint64_t workNs=0,maxWorkNs=0;
+unsigned index(uint32_t token){
+    if(token-0x7e000000u<0x10000u)return (token-0x7e000000u)/16;
+    if(token-0x7d800000u<0x10000u)return 4096+(token-0x7d800000u)/16;
+    return 8191;
+}
+void report(unsigned frames){
+    std::vector<unsigned> order;uint64_t total=0,calls=0;
+    for(unsigned i=0;i<8192;++i)if(entries[i].calls){order.push_back(i);total+=entries[i].ns;calls+=entries[i].calls;}
+    std::sort(order.begin(),order.end(),[](unsigned a,unsigned b){return entries[a].ns>entries[b].ns;});
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile: %.3f ms/frame in %.0f calls/frame; frame work %.2f ms avg, %.2f ms max",
+        total/1e6/frames,double(calls)/frames,workNs/1e6/frames,maxWorkNs/1e6);
+    for(size_t rank=0;rank<order.size()&&rank<20;++rank){unsigned i=order[rank];
+        const char* api=i<4096?"d3d9":"d3dx";unsigned local=i%4096;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile %s kind=%u method=%u: %.3f ms/frame, %.1f calls/frame, %.2f us/call",
+            api,local/256,local%256,entries[i].ns/1e6/frames,double(entries[i].calls)/frames,entries[i].ns/1e3/entries[i].calls);}
+    const auto& fx=d3dx_native_profile;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile d3dx inside: device calls %.3f ms/frame (%.0f calls), of them shader constants %.3f ms (%.0f calls); "
+        "set_constants %.3f ms (%.0f calls, device uploads included); preshader %.3f ms (%.0f runs, %.0f instructions)",
+        fx.deviceNs/1e6/frames,double(fx.deviceCalls)/frames,fx.constantNs/1e6/frames,double(fx.constantCalls)/frames,
+        fx.setConstantsNs/1e6/frames,double(fx.setConstantsCalls)/frames,fx.preshaderNs/1e6/frames,double(fx.preshaderRuns)/frames,
+        double(fx.preshaderInstructions)/frames);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile d3dx commits: %.0f/frame, %.0f with no device call or preshader; per frame %.0f pass states visited, %.0f inputs and %.0f constant sets scanned",
+        double(fx.commits)/frames,double(fx.emptyCommits)/frames,double(fx.statesVisited)/frames,double(fx.inputsScanned)/frames,double(fx.constsScanned)/frames);
+    d3dx_native_profile=D3dxNativeProfile{};d3dx_native_profile.enabled=1;
+    for(auto& entry:entries)entry=Entry{};
+    workNs=maxWorkNs=0;
+}
+}
 void d3dDispatch(){
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each D3D9 call.
@@ -337,11 +424,15 @@ void d3dDispatch(){
     static uint64_t bridgeCalls=0;static std::chrono::nanoseconds bridgeTime{},presentTime{};
     // Time one call in 64 (and every Present) so the statistic does not cost
     // two clock reads on each of the ~40k calls in a race frame.
-    bool timed=(++bridgeCalls&63u)==0||token==0x7e002110u;
+    const bool profiling=bridge_profile::enabled(),sampled=(++bridgeCalls&63u)==0;
+    bool timed=profiling||sampled||token==0x7e002110u;
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
     try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSMW","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
-    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;bridgeTime+=token==0x7e002110u?spent:spent*64;presentTime+=token==0x7e002110u?spent:std::chrono::nanoseconds{};}
+    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;
+        if(profiling){auto& entry=bridge_profile::entries[bridge_profile::index(token)];++entry.calls;
+            entry.ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());}
+        if(token==0x7e002110u){bridgeTime+=spent;presentTime+=spent;}else if(sampled)bridgeTime+=spent*64;}
     if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
         static FramePacer pacer;
@@ -349,7 +440,9 @@ void d3dDispatch(){
         // Work since the frame began, without the pacer's wait, for the system's frame hints.
         static FrameWorkHint frameHint;static std::chrono::steady_clock::time_point frameBegan=now;
         {unsigned limit=frameLimit.load(std::memory_order_relaxed);
-         frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),1000000000ll/(limit?limit:60));}
+         auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count();
+         frameHint.reportFrame(work,1000000000ll/(limit?limit:60));
+         if(profiling){bridge_profile::workNs+=uint64_t(work);bridge_profile::maxWorkNs=std::max<uint64_t>(bridge_profile::maxWorkNs,uint64_t(work));}}
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
@@ -358,7 +451,12 @@ void d3dDispatch(){
         else if(machine.hasWaiters())yieldGuestMachine();
         frameBegan=std::chrono::steady_clock::now();
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
-        if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
+        if(++frames==120){serviceGuestSound();
+#ifdef NFS_HOST_DIVERGENCE
+            host_divergence::report();
+#endif
+            if(profiling)bridge_profile::report(frames);
+            auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
             frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}
@@ -729,7 +827,28 @@ extern "C" recomp_func_t recomp_lookup(uint32_t va) {
 }
 extern "C" recomp_func_t nfs_abk_lookup(uint32_t va);  // src/runtime/nfs_abk.h
 extern "C" int nfs_guest_readable(uint32_t va,uint32_t n){return memory&&memory->readable(va,n);}
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+// Native ID3DXEffect (d3dx_bridge.inc) instead of the translated d3dx9_26 one.
+// /sdcard/nfsmw/fx_translated switches back to the translated code (A/B tests).
+bool nativeEffects(){static const bool enabled=access("/sdcard/nfsmw/fx_translated",F_OK)!=0;return enabled;}
+#include "d3dx_selftest.inc"
+// D3DXCreateEffectFromResourceA(device, module, resource, defines, include, flags, pool, effect, errors)
+void createEffectFromResource(){
+    uint32_t handle=locateResource(arg(1),arg(2),10,0x409);   // RT_RCDATA, as d3dx9 looks it up
+    auto found=handle?resourceHandles.find(handle):resourceHandles.end();
+    if(found==resourceHandles.end()){
+        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSMW","D3DX effect resource %08x not found",arg(2));
+        if(arg(7))write32(arg(7),0);if(arg(8))write32(arg(8),0);ret(0x80004005u,9);return;}
+    if(fxSelftestEnabled()){uint32_t a0=arg(0),a1=arg(1),a2=arg(2),a5=arg(5);uint32_t esp=g_esp;
+        fxSelftest(a0,a1,a2,a5,found->second.address,found->second.size);g_esp=esp;}
+    ret(createGuestD3DXEffect(arg(0),found->second.address,found->second.size,arg(5),arg(6),arg(7),arg(8)),9);
+}
+void createEffectPool(){ret(createGuestD3DXEffectPool(arg(0)),1);}
+#endif
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+    if((va==0x00BE8626u||va==0x00BE74E0u)&&nativeEffects()&&!fxSelftestBypass)return va==0x00BE8626u?createEffectFromResource:createEffectPool;
+#endif
     if(crtSortTestActive&&va==crtSortTestAddress)return crtQsort;
     if(crtSortTestActive&&va==crtCompareTestAddress)return crtCompareTest;
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;
@@ -744,6 +863,7 @@ extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
+    if(va>=0x7d801000u&&va<0x7d803000u&&!(va%16)){d3dToken=va;return d3dDispatch;}   // native D3DX effects
 #endif
     if (va<importBase || (va-importBase)%16) return nullptr;
     uint32_t index=(va-importBase)/16;
@@ -862,6 +982,23 @@ void setGuestPadConnected(bool connected){
 }
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
 void setGuestDisplaySize(unsigned width,unsigned height){displayWidth=width;displayHeight=height;}
+// Window size from the activity's content rect (unaffected by the buffer size DXVK sets).
+// A different shape while the game runs (foldable opened or closed) makes it re-apply its mode.
+void noteGuestWindowSize(unsigned width,unsigned height){
+    if(width<320||height<240)return;
+    static unsigned lastW=0,lastH=0;
+    unsigned w=std::max(width,height),h=std::min(width,height);
+    // Only a real change of shape (fold 2.33 <-> unfold ~1.1), not system bars coming and going.
+    float ratio=float(w)/float(h),last=lastW?float(lastW)/float(lastH):ratio;
+    bool changed=lastW&&(ratio>last*1.1f||ratio<last/1.1f);
+    if(w==lastW&&h==lastH)return;
+    lastW=w;lastH=h;nfs_widescreen_set_display_size(w,h);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Window %ux%u",w,h);
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+    if(changed&&memory)requestD3D9Reset();
+#endif
+}
+extern "C" uint32_t nfs_guest_alloc(uint32_t bytes){try{return allocate(bytes);}catch(...){return 0;}}
 void setGuestResolution(unsigned width,unsigned height){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;
     if(width<320||height<240||width>8192||height>8192){renderWidth=renderHeight=0;return;}

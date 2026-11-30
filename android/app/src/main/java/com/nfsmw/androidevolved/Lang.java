@@ -104,11 +104,6 @@ final class Lang {
         add("GPU y funciones Vulkan", "GPU and Vulkan features", "GPU e recursos Vulkan");
         add("Idioma del juego", "Game language", "Idioma do jogo");
         add("Servidor online", "Online server", "Servidor online");
-        add("Buscar actualizaciones", "Check for updates", "Procurar atualizações");
-        add("Comprobando GitHub…", "Checking GitHub…", "Verificando o GitHub…");
-        add("Versión %s", "Version %s", "Versão %s");
-        add("Reportar un problema", "Report a problem", "Reportar um problema");
-        add("Log completo a GitHub", "Full log to GitHub", "Log completo para o GitHub");
         add("No se encontraron idiomas en memoria interna/nfsmw/LANGUAGES.", "No languages found in internal storage/nfsmw/LANGUAGES.",
                 "Nenhum idioma encontrado em armazenamento interno/nfsmw/LANGUAGES.");
         add("Aceptar", "OK", "OK");
@@ -175,33 +170,8 @@ final class Lang {
         add("Driver importado: %s. Usa Probar driver para comprobarlo.", "Driver imported: %s. Use Test driver to check it.",
                 "Driver importado: %s. Use Testar driver para verificá-lo.");
         add("No se pudo importar el driver: ", "Could not import the driver: ", "Não foi possível importar o driver: ");
-        add("Actualizaciones", "Updates", "Atualizações");
-        add("Tienes la versión %s. No hay una versión más reciente en GitHub.", "You have version %s. There is no newer version on GitHub.",
-                "Você tem a versão %s. Não há uma versão mais recente no GitHub.");
-        add("Nueva versión disponible: %s", "New version available: %s", "Nova versão disponível: %s");
-        add("Puedes descargarla desde GitHub o seguir jugando con esta versión. Instala el APK encima del actual para conservar tus partidas y ajustes.",
-                "You can download it from GitHub or keep playing this version. Install the APK over the current one to keep your saves and settings.",
-                "Você pode baixá-la no GitHub ou continuar jogando esta versão. Instale o APK por cima do atual para manter seus saves e ajustes.");
-        add("Actualizar", "Update", "Atualizar");
-        add("Más tarde", "Later", "Mais tarde");
-        add("¡Actualizado a la versión %s!", "Updated to version %s!", "Atualizado para a versão %s!");
-        add("Cargando las novedades…", "Loading what's new…", "Carregando as novidades…");
-        add("Ver en GitHub", "View on GitHub", "Ver no GitHub");
-        add("No se pudieron cargar las novedades (sin conexión o aún no publicadas). Puedes verlas en GitHub.",
-                "Couldn't load what's new (offline or not published yet). You can read it on GitHub.",
-                "Não foi possível carregar as novidades (sem conexão ou ainda não publicadas). Você pode vê-las no GitHub.");
         add("El juego se cerró", "The game closed", "O jogo fechou");
-        add("%s.\n\n¿Quieres enviar el registro completo a GitHub para que se pueda corregir?",
-                "%s.\n\nDo you want to send the full log to GitHub so it can be fixed?",
-                "%s.\n\nQuer enviar o registro completo ao GitHub para que possa ser corrigido?");
-        add("Reportar en GitHub", "Report on GitHub", "Reportar no GitHub");
         add("Ahora no", "Not now", "Agora não");
-        add("Preparando el registro…", "Preparing the log…", "Preparando o registro…");
-        add("El registro completo se ha guardado en:\n%s\n\nSe abrirá la issue en GitHub con un resumen técnico ya escrito. Describe qué pasó y, si puedes, adjunta ese ZIP (GitHub no permite adjuntarlo automáticamente).",
-                "The full log was saved to:\n%s\n\nA GitHub issue will open with a technical summary already written. Describe what happened and, if you can, attach that ZIP (GitHub does not allow attaching it automatically).",
-                "O registro completo foi salvo em:\n%s\n\nUma issue será aberta no GitHub com um resumo técnico já escrito. Descreva o que aconteceu e, se puder, anexe esse ZIP (o GitHub não permite anexá-lo automaticamente).");
-        add("Abrir GitHub", "Open GitHub", "Abrir GitHub");
-        add("No se pudo preparar el registro: ", "Could not prepare the log: ", "Não foi possível preparar o registro: ");
         add("No hay un navegador para abrir %s", "No browser available to open %s", "Não há navegador para abrir %s");
 
         // Game options (GameOptions).
@@ -219,7 +189,6 @@ final class Lang {
         add("HUD proporcional", "Proportional HUD", "HUD proporcional");
         add("HUD original estirado", "Original stretched HUD", "HUD original esticado");
         add("Minimapa", "Minimap", "Minimapa");
-        add("Canal del desarrollador oficial", "Official developer channel", "Canal del desarrollador oficial");
         add("Arriba a la izquierda", "Top left", "Superior esquerdo");
         add("Abajo a la izquierda (original)", "Bottom left (original)", "Inferior esquerdo (original)");
         add("Sincronía CPU/GPU", "CPU/GPU sync", "Sincronia CPU/GPU");

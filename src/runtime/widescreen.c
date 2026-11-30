@@ -14,18 +14,69 @@
 #endif
 static unsigned render_width,render_height;
 static float display_aspect;
-static float hud_center=320.f;
+static float hud_center=320.f,hud_vcenter=240.f;
 static void put_float(uint32_t address,float value){uint32_t bits;memcpy(&bits,&value,sizeof(value));MEM32(address)=bits;}
+/* Wider than 4:3: more HUD units across (Hor+). Narrower, like the unfolded
+ * inner screen of a foldable (about 1.1:1): the 640 units stay across and the
+ * height grows (Vert+), instead of cutting off both sides of the 4:3 layout.
+ * 0x8AF9A0 and 0x894B38 are the vertical twins of 0x8AF9A4 and 0x894B40
+ * (1/240 and 240, the same FE projection and position code). */
 static void update_hud(void){
     float aspect=display_aspect>0.f?display_aspect:4.f/3.f;
-    hud_center=240.f*aspect;
+    if(aspect>=4.f/3.f){hud_center=240.f*aspect;hud_vcenter=240.f;}
+    else{hud_center=320.f;hud_vcenter=320.f/aspect;}
     put_float(0x008AF9A4u,1.f/hud_center);
     put_float(0x00894B40u,hud_center);
+    put_float(0x008AF9A0u,1.f/hud_vcenter);
+    put_float(0x00894B38u,hud_vcenter);
 }
 
 void nfs_widescreen_init(const char *game_root) { (void)game_root; }
 void nfs_widescreen_set_display_aspect(float aspect) { display_aspect=aspect>1.f&&aspect<8.f?aspect:0.f; }
 void nfs_widescreen_set_resolution(unsigned width, unsigned height) { render_width=width;render_height=height; }
+
+/* The game's own resolution option (g_RacingResolution 0..5 at 0x90181C, six
+ * 4:3 modes) becomes a share of the window the game is shown in: cover screen
+ * or the unfolded inner screen of a foldable, whichever is current when the
+ * game applies its mode (0x6DB0D0, also after a lost device). The menu labels
+ * (OPT_VO_PC_RES_* in the language file) show the size that index gives. */
+static volatile unsigned window_width,window_height;
+static const unsigned resolution_percent[6]={50,60,70,75,85,100};
+static const uint32_t resolution_label_hash[6]={0xDCCBD59Eu,0x6D6BB416u,0xA7470774u,0x4EF21B32u,0x2D31055Au,0x76667B12u};
+static uint32_t resolution_label;   /* guest buffer, 16 bytes per index */
+void nfs_widescreen_set_display_size(unsigned width, unsigned height) {
+    window_width=width>height?width:height;window_height=width>height?height:width;
+}
+int nfs_widescreen_resolution_size(unsigned index, unsigned *width, unsigned *height) {
+    unsigned w=window_width,h=window_height;
+    if(!w||!h)return 0;
+    if(index>5u)index=5u;
+    *width=(w*resolution_percent[index]/100u+1u)&~1u;
+    *height=(h*resolution_percent[index]/100u+1u)&~1u;
+    return 1;
+}
+static void apply_resolution(void){
+    unsigned w,h;
+    if(nfs_widescreen_resolution_size(MEM32(0x0090181Cu),&w,&h)){
+        MEM32(MEM32(g_esp+4))=w;MEM32(MEM32(g_esp+8))=h;
+        if(display_aspect>0.f)display_aspect=(float)window_width/(float)window_height;
+        HUD_LOG("Resolution option %u: %ux%u (window %ux%u)",MEM32(0x0090181Cu),w,h,window_width,window_height);
+    }else if(render_width&&render_height){
+        MEM32(MEM32(g_esp+4))=render_width;MEM32(MEM32(g_esp+8))=render_height;
+    }
+}
+/* At the returns of the string lookup 0x56BB80 (hash in edx, text in eax). */
+static void resolution_label_text(void){
+    for(unsigned i=0;i<6u;++i){
+        unsigned w,h;
+        if(g_edx!=resolution_label_hash[i]||!nfs_widescreen_resolution_size(i,&w,&h))continue;
+        if(!resolution_label&&!(resolution_label=nfs_guest_alloc(6u*16u)))return;
+        char text[16];snprintf(text,sizeof text,"%ux%u",w,h);
+        memcpy((void*)ADDR(resolution_label+i*16u),text,strlen(text)+1);
+        g_eax=resolution_label+i*16u;
+        return;
+    }
+}
 int nfs_widescreen_hud_entries(void) { return 0; }
 /* Minimap vertical move (Android: the bottom-left corner sits under the
  * steering thumb). Minimap::AdjustForWidescreen (0x5678A0) moves the map
@@ -186,11 +237,11 @@ void recomp_hook(uint32_t va) {
     case 0x006CF5E2u:g_st[0]*=fov_scale[2]/get_float(0x0089096Cu);return;
     case 0x006C27F9u:case 0x006C2810u:case 0x006C2827u:
     case 0x006C283Eu:case 0x006C2855u:case 0x006C286Cu:
-        if(render_width&&render_height){
-            MEM32(MEM32(g_esp+4))=render_width;
-            MEM32(MEM32(g_esp+8))=render_height;
-        }
+        apply_resolution();
         update_hud();
+        return;
+    case 0x0056BBDFu:case 0x0056BBE8u:case 0x0056BBF1u:case 0x0056BBF8u:
+        resolution_label_text();
         return;
     case 0x005696C0u:update_minimap(g_ecx);return;
     /* After each original mov [esp+offset],320, before its following Y write. */
@@ -200,9 +251,18 @@ void recomp_hook(uint32_t va) {
     case 0x0059A12Bu:put_float(g_esp+0xc4,hud_center);return;
     case 0x0059A5B6u:case 0x0059A849u:put_float(g_esp+0x94,hud_center);return;
     case 0x005A44D0u:put_float(g_esp+0x64,hud_center);return;
-    /* Original GetCursorPos conversion returns 0..640. HUD coordinates now
-     * span 0..2*center; change the result before the game computes deltas. */
-    case 0x006C9C5Cu:MEM32(g_esi+4)=(uint32_t)((float)(int32_t)MEM32(g_esi+4)*(hud_center/320.f));return;
+    /* After each original mov [esp+offset],240 (the Y of the same centers). */
+    case 0x00584F05u:put_float(g_esp+0x94,hud_vcenter);return;
+    case 0x00599E8Fu:put_float(g_esp+0x88,hud_vcenter);return;
+    case 0x0059A136u:put_float(g_esp+0xc8,hud_vcenter);return;
+    case 0x0059A5C1u:case 0x0059A854u:put_float(g_esp+0x98,hud_vcenter);return;
+    case 0x005A44D8u:put_float(g_esp+0x68,hud_vcenter);return;
+    /* Original GetCursorPos conversion returns 0..640 x 0..480. HUD coordinates
+     * now span 0..2*center; change the result before the game computes deltas. */
+    case 0x006C9C5Cu:
+        MEM32(g_esi+4)=(uint32_t)((float)(int32_t)MEM32(g_esi+4)*(hud_center/320.f));
+        MEM32(g_esi+8)=(uint32_t)((float)(int32_t)MEM32(g_esi+8)*(hud_vcenter/240.f));
+        return;
     }
     fprintf(stderr, "Unexpected disabled MW render hook at 0x%08X\n", (unsigned)va);
     abort();

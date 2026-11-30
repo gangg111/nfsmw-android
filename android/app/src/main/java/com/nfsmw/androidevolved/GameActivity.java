@@ -29,11 +29,27 @@ public final class GameActivity extends NativeActivity {
     static { System.loadLibrary("nfsmw_android"); }
     private boolean requested;
     private boolean foreground;
+    // Power log (with the bridge profile flag): the battery's instantaneous
+    // current every 5 s, which adb cannot read without root. Samsung reports
+    // CURRENT_NOW in mA or uA depending on the model, so the raw value is logged.
+    private final android.os.Handler powerHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable powerSample = new Runnable() {
+        @Override public void run() {
+            android.os.BatteryManager battery = (android.os.BatteryManager) getSystemService(BATTERY_SERVICE);
+            Intent state = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            int voltage = state == null ? -1 : state.getIntExtra(android.os.BatteryManager.EXTRA_VOLTAGE, -1);
+            int plugged = state == null ? -1 : state.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1);
+            android.util.Log.i("NFSMW", "Power sample: current_now=" + battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                    + " voltage_mV=" + voltage + " plugged=" + plugged);
+            powerHandler.postDelayed(this, 5000);
+        }
+    };
+    private static boolean powerLogEnabled() { return new java.io.File("/sdcard/nfsmw/bridge_profile").exists(); }
     private TextView status;
     private PopupWindow statusWindow;
     private PopupWindow controlsWindow;
     private RacingControlsView touchControls;
-    private boolean statusHidden;
+    private boolean statusHidden = true;   // status messages go to logcat only, never on screen
     private Runnable statusHideTask;
     private static native void nativeKey(int scan, boolean down);
     private static native boolean nativeDrivingControls();
@@ -255,7 +271,7 @@ public final class GameActivity extends NativeActivity {
         status.setBackgroundColor(0xb0000000);
         status.setTextSize(18);
         status.setPadding(24, 16, 24, 16);
-        status.setText("NFS Most Wanted Android Evolved\nComprobando memoria interna/nfsmw…");
+        status.setText("NFS Most Wanted PL\nComprobando memoria interna/nfsmw…");
         // NativeActivity gives its main window surface to Vulkan; use a separate
         // non-interactive popup surface for the diagnostic text.
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -268,19 +284,7 @@ public final class GameActivity extends NativeActivity {
         controlsWindow.setClippingEnabled(false);
     }
     public void setStatus(String message) {
-        runOnUiThread(() -> {
-            if (statusHideTask != null) status.removeCallbacks(statusHideTask);
-            if (message.contains("Ejecutando entrada CRT")) {
-                status.setText("NFS Most Wanted Android Evolved\n" + message);
-                statusHideTask = () -> {statusHidden=true;if(statusWindow.isShowing())statusWindow.dismiss();};
-                status.postDelayed(statusHideTask, 8000);
-            } else {
-                statusHidden=false;
-                status.setText("NFS Most Wanted Android Evolved\n" + message);
-                if (!statusWindow.isShowing() && hasWindowFocus())
-                    statusWindow.showAtLocation(getWindow().getDecorView(), Gravity.TOP | Gravity.START, 0, 0);
-            }
-        });
+        android.util.Log.i("NFSMW", "Status: " + message);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
@@ -316,14 +320,9 @@ public final class GameActivity extends NativeActivity {
         }
         if (hold) lanBroadcasts.acquire(); else lanBroadcasts.release();
     }
-    // After 3 minutes in the game (time in the foreground), once per launch:
-    // the official developer channel.
-    private long creditLeftMs=180000,creditSinceMs;
-    private final Runnable creditToast=()->{creditLeftMs=0;Toast.makeText(this,"yt: daniel54bhp",Toast.LENGTH_LONG).show();};
-    private final android.os.Handler creditHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     @Override protected void onPause() {
         foreground=false;
-        if(creditLeftMs>0){creditHandler.removeCallbacks(creditToast);creditLeftMs=Math.max(1,creditLeftMs-(android.os.SystemClock.uptimeMillis()-creditSinceMs));}
+        powerHandler.removeCallbacks(powerSample);
         holdLanBroadcasts(false);
         updateTiltSensor();
         if(inputManager!=null)inputManager.unregisterInputDeviceListener(gamepadListener);
@@ -335,7 +334,7 @@ public final class GameActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         foreground=true;
-        if(creditLeftMs>0){creditSinceMs=android.os.SystemClock.uptimeMillis();creditHandler.postDelayed(creditToast,creditLeftMs);}
+        if(powerLogEnabled()){powerHandler.removeCallbacks(powerSample);powerHandler.post(powerSample);}
         holdLanBroadcasts(true);
         updateTiltSensor();
         if(inputManager!=null){inputManager.registerInputDeviceListener(gamepadListener,null);updateGamepads();}

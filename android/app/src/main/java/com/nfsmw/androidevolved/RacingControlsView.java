@@ -179,16 +179,10 @@ final class RacingControlsView extends View {
             drawToolbarButton(canvas,new RectF(w/2-65,70,w/2+65,106),tr("OPCIONES"));
         }
         canvas.restore();
-        if(pointerVisible&&!racing&&!editing) {
-            path.reset();path.moveTo(pointerX,pointerY);
-            path.lineTo(pointerX+8,pointerY+28);path.lineTo(pointerX+15,pointerY+19);
-            path.lineTo(pointerX+27,pointerY+18);path.close();
-            fill.setColor(Color.WHITE);canvas.drawPath(path,fill);
-            line.setColor(Color.BLACK);line.setStrokeWidth(2);canvas.drawPath(path,line);
-        }
+        // No pointer arrow: touch drives the game's mouse invisibly.
     }
     private void drawControl(Canvas canvas,Control c) {
-        boolean on=c.held>0, picked=editing&&c==selected;
+        boolean on=c.held>0||(c==nitroLatched), picked=editing&&c==selected;
         float cx=c.area.centerX(),cy=c.area.centerY(),r=Math.min(c.area.width(),c.area.height())/2;
         int ink=on?ACCENT:0xE6FFFFFF;
         line.setStrokeWidth(Math.max(1.6f,r*.06f));
@@ -439,15 +433,28 @@ final class RacingControlsView extends View {
     }
     private void pointerRelease() { if(pointerId>=0){pointerId=-1;pointerTouch(pointerX,pointerY,2);} }
     /** Releases fingers the event no longer carries (their ACTION_POINTER_UP never arrived). */
-    private void releaseLiftedFingers(MotionEvent e) {
+    private boolean releaseLiftedFingers(MotionEvent e) {
+        boolean released=false;
         java.util.Iterator<java.util.Map.Entry<Integer,Control>> it=fingers.entrySet().iterator();
         while(it.hasNext()) {
             java.util.Map.Entry<Integer,Control> finger=it.next();
-            if(e.findPointerIndex(finger.getKey())<0){release(finger.getValue());it.remove();}
+            if(e.findPointerIndex(finger.getKey())<0){release(finger.getValue());it.remove();released=true;}
         }
-        if(pointerId>=0&&e.findPointerIndex(pointerId)<0)pointerRelease();
+        if(pointerId>=0&&e.findPointerIndex(pointerId)<0){pointerRelease();released=true;}
+        return released;
     }
-    void releaseAll() { for(Control c:fingers.values()) release(c); fingers.clear(); pointerRelease(); invalidate(); }
+    // N2O is a toggle: one tap holds it, the next tap lets go, so a thumb can stay on the gas.
+    private Control nitroLatched;
+    private static boolean isNitro(Control c) { return c!=null&&"nitro".equals(c.icon); }
+    private void toggleNitro(Control c) {
+        nitroLatched=nitroLatched==c?null:c;
+        keys.set(c.scan,nitroLatched!=null);
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+    }
+    private void dropNitro() { if(nitroLatched!=null){keys.set(nitroLatched.scan,false);nitroLatched=null;} }
+    /** Fingers only: the N2O toggle survives lifting all fingers. */
+    private void releaseFingers() { for(Control c:fingers.values()) release(c); fingers.clear(); pointerRelease(); invalidate(); }
+    void releaseAll() { releaseFingers(); dropNitro(); }
     @Override public boolean onTouchEvent(MotionEvent e) {
         if(editing)return editTouch(e);
         int action=e.getActionMasked(),index=e.getActionIndex(),id=e.getPointerId(index);
@@ -459,23 +466,30 @@ final class RacingControlsView extends View {
         // A new gesture means no finger is down: anything still held lost its
         // ACTION_UP (edge gestures, palm rejection, overlays) and would stay
         // pressed forever, e.g. the left arrow steering by itself.
-        if(action==MotionEvent.ACTION_DOWN)releaseAll();
-        else releaseLiftedFingers(e);
+        boolean lifted=false;
+        if(action==MotionEvent.ACTION_DOWN)releaseFingers();
+        else lifted=releaseLiftedFingers(e);
         if(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_POINTER_DOWN) {
             Control c=hit(e.getX(index),e.getY(index));if(c!=null&&c.scan==STICK&&c.held>0)c=null;
+            if(isNitro(c)){toggleNitro(c);release(fingers.put(id,null));invalidate();return true;}
             if(c==null&&pointerId<0&&hit(e.getX(index),e.getY(index))==null){pointerId=id;pointerTouch(e.getX(index),e.getY(index),0);}
             release(fingers.put(id,c));hold(c);if(c!=null&&c.scan==STICK)steer(c,e.getX(index));
         } else if(action==MotionEvent.ACTION_MOVE) {
+            // A thumb resting on the gas sends MOVE events at the touch rate
+            // (120-240 Hz): redraw only when a finger changed control or steered,
+            // otherwise the overlay costs ~10% of a core in RenderThread.
+            boolean changed=lifted;
             for(int i=0;i<e.getPointerCount();++i) {
                 int pointer=e.getPointerId(i);
                 if(pointer==pointerId){pointerTouch(e.getX(i),e.getY(i),1);continue;}
                 Control old=fingers.get(pointer),next=hit(e.getX(i),e.getY(i));
-                if(old!=null&&old.scan==STICK) {steer(old,e.getX(i));continue;}
+                if(old!=null&&old.scan==STICK) {steer(old,e.getX(i));changed=true;continue;}
                 // Menu-style buttons do not slide; pedals and arrows follow the thumb.
                 if(old!=null&&old.scan<0)continue;
-                if(next!=null&&(next.scan==STICK&&next.held>0||next.scan<0&&next.scan!=STICK))next=null;
-                if(old!=next) {release(old);fingers.put(pointer,next);hold(next);if(next!=null&&next.scan==STICK)steer(next,e.getX(i));}
+                if(next!=null&&(next.scan==STICK&&next.held>0||next.scan<0&&next.scan!=STICK||isNitro(next)))next=null;
+                if(old!=next) {release(old);fingers.put(pointer,next);hold(next);if(next!=null&&next.scan==STICK)steer(next,e.getX(i));changed=true;}
             }
+            if(!changed)return true;
         } else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_POINTER_UP) {
             if(id==pointerId){pointerId=-1;pointerTouch(e.getX(index),e.getY(index),2);}
             Control c=fingers.remove(id); release(c);
@@ -485,7 +499,7 @@ final class RacingControlsView extends View {
                 else if(c.scan==EDIT) {releaseAll();editing=true;selected=null;}
                 performClick();
             }
-            if(action==MotionEvent.ACTION_UP)releaseAll();  // the last finger left
+            if(action==MotionEvent.ACTION_UP)releaseFingers();  // the last finger left
         }
         invalidate();return true;
     }

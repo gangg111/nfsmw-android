@@ -12,5 +12,12 @@ static void guest_memmove(void){
     if(size)memmove((void*)ADDR(destination),(const void*)ADDR(source),size);
     g_eax=destination;g_esp+=4; // cdecl: caller removes its three arguments
 }
-nfs_override_fn nfs_override_lookup(uint32_t va) { return va==0x007C4840u?guest_memmove:0; }
-int nfs_override_count(void) { return 1; }
+/* speed.exe 0x56FDB0 draws the front-end mouse arrow at (x, y); its only caller
+ * is 0x516F93 (cdecl, caller pops both arguments). Its state (0x91CFB0..B8,
+ * 0x91D8D0) is read nowhere else, and menu hit-testing reads the mouse object
+ * 0x987F50 separately, so touch keeps working with the arrow never drawn. */
+static void guest_no_mouse_arrow(void){ g_esp+=4; }
+nfs_override_fn nfs_override_lookup(uint32_t va) {
+    return va==0x007C4840u?guest_memmove:va==0x0056FDB0u?guest_no_mouse_arrow:0;
+}
+int nfs_override_count(void) { return 2; }

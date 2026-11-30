@@ -7,6 +7,7 @@ std::string connectGuestRuntime(const char* executable);
 void requestGuestRuntimeStop();
 void setGuestPaused(bool paused);
 void setGuestDisplaySize(unsigned width,unsigned height);
+void noteGuestWindowSize(unsigned width,unsigned height);
 void setGuestKey(unsigned scan,bool down);
 void clearGuestInput();
 bool guestDrivingControls();

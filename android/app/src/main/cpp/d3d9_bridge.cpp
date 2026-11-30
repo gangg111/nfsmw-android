@@ -16,6 +16,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <vector>
 
 extern "C" IDirect3D9* Direct3DCreate9(UINT sdk);
 extern "C" void dxvkAndroidSetWindow(ANativeWindow* window);
@@ -188,7 +189,8 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 std::vector<D3DDISPLAYMODE> adapterModes(IDirect3D9* d3d,UINT adapter,D3DFORMAT format){
     std::vector<D3DDISPLAYMODE> modes;
     if(format==D3DFMT_X8R8G8B8||format==D3DFMT_R5G6B5)
-        for(auto size:{std::pair<UINT,UINT>{640,480},{800,600},{1024,768},{1280,960},{1280,1024}})modes.push_back({size.first,size.second,60,format});
+        // All six of the game's modes: each is a share of the window (widescreen.c), so all must be selectable.
+        for(auto size:{std::pair<UINT,UINT>{640,480},{800,600},{1024,768},{1280,960},{1280,1024},{1600,1200}})modes.push_back({size.first,size.second,60,format});
     UINT count=d3d->GetAdapterModeCount(adapter,format);
     for(UINT i=0;i<count;++i){D3DDISPLAYMODE mode{};
         if(FAILED(d3d->EnumAdapterModes(adapter,format,i,&mode)))continue;
@@ -199,8 +201,11 @@ std::vector<D3DDISPLAYMODE> adapterModes(IDirect3D9* d3d,UINT adapter,D3DFORMAT 
 // always reports D3D_OK, so the game would keep drawing on the half-reset device and
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
-bool deviceResetPending=false;
+std::atomic<bool> deviceResetPending{false};
+void requestD3D9Reset(){deviceResetPending=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Window shape changed: asking the game for a device reset");}
+#include "d3dx_bridge.inc"
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    if(token-fxMethodBase<0x10000u)return dispatchGuestD3DX(token,args,argumentCount);
     uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
     auto found=objects.end();IUnknown* object=nullptr;
     if(kind==2&&method>2&&args[0]==hotDeviceAddress&&hotDeviceNative)object=hotDeviceNative;

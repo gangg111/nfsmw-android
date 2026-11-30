@@ -103,6 +103,18 @@ endif()
 if(NFS_GUEST_LTO)
     target_compile_options(nfs_guest PRIVATE -flto=thin)
 endif()
+# Host-divergence detector (diagnostic builds only): every float->int conversion
+# in the lifted game code that is out of range is undefined in C, and ARM64 and
+# x86 give different results there (x86 stores the integer indefinite, ARM64
+# saturates or wraps). The sanitizer checks each one; the handlers in
+# guest_runtime.cpp count hits per call site and log them, and
+# scripts/host_divergence_sites.py maps the sites to game instructions using
+# the line tables of the unstripped library.
+option(NFS_HOST_DIVERGENCE "Log out-of-range float->int conversions of the game code" OFF)
+if(NFS_HOST_DIVERGENCE)
+    target_compile_options(nfs_guest PRIVATE -fsanitize=float-cast-overflow -fsanitize-minimal-runtime -gline-tables-only)
+    target_compile_definitions(nfs_guest PRIVATE RECOMP_COUNT_INDEFINITE)
+endif()
 # Custom Vulkan drivers (Turnip, ...) imported in the launcher, as in the MW/Carbon ports.
 # libadrenotools is pinned in third_party/ (BSD-2-Clause); no driver is bundled.
 if(NFS_CUSTOM_DRIVERS)
@@ -111,11 +123,18 @@ endif()
 add_library(nfsmw_diagnostics SHARED gpu_probe.cpp vulkan_driver.cpp)
 target_link_libraries(nfsmw_diagnostics PRIVATE android log dl)
 target_compile_options(nfsmw_diagnostics PRIVATE -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers)
+# Native ID3DXEffect: Wine's d3dx9 effect framework (LGPL, d3dx_native/), used by
+# d3dx_bridge.inc in place of the translated d3dx9_26 effects.
+set(DXVK_NATIVE_INCLUDE_DIR "${DXVK_SOURCE}/include/native")
+include("${CMAKE_CURRENT_SOURCE_DIR}/d3dx_native/d3dx_native.cmake")
 add_library(nfsmw_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" "${NFS_ROOT}/src/runtime/abk_code.c" $<TARGET_OBJECTS:nfs_guest>)
 target_include_directories(nfsmw_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(nfsmw_android PRIVATE "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFS_ROOT}/src/runtime" "${NFSU2_ROOT}/src/runtime")
 target_compile_definitions(nfsmw_android PRIVATE RECOMP_STRICT_ICALL RECOMP_X87_WINDOW)
+if(NFS_HOST_DIVERGENCE)
+    target_compile_definitions(nfsmw_android PRIVATE NFS_HOST_DIVERGENCE)
+endif()
 if(SERVER_GEN_SOURCES)
     target_compile_definitions(nfsmw_android PRIVATE NFS_SERVER_DLL)
 endif()
@@ -123,7 +142,7 @@ target_compile_features(nfsmw_android PRIVATE cxx_std_17)
 target_compile_definitions(nfsmw_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(nfsmw_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
 target_link_options(nfsmw_android PRIVATE "-uANativeActivity_onCreate")
-target_link_libraries(nfsmw_android PRIVATE native_app_glue android log vulkan dxvk_android aaudio dl)
+target_link_libraries(nfsmw_android PRIVATE native_app_glue android log vulkan dxvk_android d3dx_native aaudio dl)
 if(NFS_GUEST_LTO)
     target_link_options(nfsmw_android PRIVATE -flto=thin "-Wl,--thinlto-jobs=4"
         "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")

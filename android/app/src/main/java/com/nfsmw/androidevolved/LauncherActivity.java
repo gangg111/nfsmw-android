@@ -52,7 +52,7 @@ public final class LauncherActivity extends Activity {
     private LinearLayout checksList, optionsList;
     private TextView status;
     private Button play, access;
-    private boolean playAfterProbe, checkingUpdates, resumed;
+    private boolean playAfterProbe, resumed;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -61,48 +61,40 @@ public final class LauncherActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+        // Local build: no launcher menu. English launcher texts (only seen when files or access are
+        // missing), Polish game, no language picker, update check or release notes; the game starts
+        // on its own once the files are readable.
+        if (!Lang.chosen(this)) Lang.set(this, Lang.EN);
+        GameOptions.prefs(this).edit().putString(GameOptions.LANGUAGE, "Polish").apply();
+        // Once: 120 FPS asked the system for 8.3 ms frames and the phone ran hot; 60 is the new default.
+        if (!GameOptions.prefs(this).getBoolean("fps60_once", false))
+            GameOptions.prefs(this).edit().putString(GameOptions.FPS, "60").putBoolean("fps60_once", true).apply();
         setContentView(buildScreen());
-        // First launch: the three flags come before any option.
-        if (!Lang.chosen(this)) showLanguagePicker();
-        checkUpdates(false);
-        String updated = ReleaseUpdates.pendingWhatsNew(this);
-        if (updated != null) showWhatsNew(updated);
     }
 
-    /** First launch after an update: the installed version's release notes from GitHub. */
-    private void showWhatsNew(String version) {
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(tr("¡Actualizado a la versión %s!", version))
-                .setMessage(tr("Cargando las novedades…"))
-                .setPositiveButton(tr("Aceptar"), (d, which) -> ReleaseUpdates.whatsNewSeen(this))
-                .setNeutralButton(tr("Ver en GitHub"), (d, which) -> {
-                    ReleaseUpdates.whatsNewSeen(this);
-                    openUrl(Uri.parse("https://github.com/codepdbh/nfsmwpc-recompiled/releases/tag/v" + Uri.encode(version)));
-                })
-                .setOnCancelListener(d -> ReleaseUpdates.whatsNewSeen(this))
-                .show();
-        ReleaseUpdates.releaseNotes(this, version, notes -> {
-            if (!dialog.isShowing()) return;
-            // In the app, skip the download/install preamble of the release page.
-            int start = notes == null ? -1 : notes.indexOf("Novedades");
-            if (start > 0) notes = notes.substring(start);
-            dialog.setMessage(notes != null ? notes
-                    : tr("No se pudieron cargar las novedades (sin conexión o aún no publicadas). Puedes verlas en GitHub."));
-        });
+    private boolean accessAsked, launched;
+
+    /** Straight into the game: asks for file access once, then launches as soon as the files are there. */
+    private boolean autoLaunch() {
+        if (launched) return true;
+        if (!allowed()) {
+            if (!accessAsked) { accessAsked = true; requestAccess(); }
+            return false;
+        }
+        File root = gameRoot();
+        if (!new File(root, "Speed.exe").isFile() || !new File(root, "LANGUAGES/Polish.bin").isFile()) return false;
+        launched = true;
+        launch();
+        finish();
+        return true;
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (autoLaunch()) return;
         refresh();
-        String crash = Diagnostics.unreportedCrash(this);
-        if (crash != null) {
-            Diagnostics.acknowledgeCrashes(this);
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(tr("El juego se cerró")).setMessage(tr("%s.\n\n¿Quieres enviar el registro completo a GitHub para que se pueda corregir?", crash))
-                    .setPositiveButton(tr("Reportar en GitHub"), (dialog, which) -> prepareReport(crash))
-                    .setNegativeButton(tr("Ahora no"), null).show();
-        }
+        Diagnostics.acknowledgeCrashes(this);
     }
 
     @Override protected void onPause() {
@@ -167,12 +159,6 @@ public final class LauncherActivity extends Activity {
         accessParams.topMargin = dp(10);
         left.addView(access, accessParams);
 
-        Button channel = actionButton(tr("Canal del desarrollador oficial"), false);
-        channel.setOnClickListener(view -> openChannel());
-        LinearLayout.LayoutParams channelParams = new LinearLayout.LayoutParams(-1, dp(46));
-        channelParams.topMargin = dp(10);
-        left.addView(channel, channelParams);
-
         // Right: options.
         LinearLayout right = card();
         LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, -1, 1f);
@@ -227,9 +213,6 @@ public final class LauncherActivity extends Activity {
         for (GameOptions.Option option : GameOptions.ALL)
             optionsList.addView(optionRow(tr(option.title), tr(option.label(GameOptions.get(this, option.key))), () -> chooseOption(option)));
         optionsList.addView(optionRow(tr("Servidor online"), GameOptions.onlineServer(this), this::chooseOnlineServer));
-        optionsList.addView(optionRow(tr("Buscar actualizaciones"),
-                checkingUpdates ? tr("Comprobando GitHub…") : tr("Versión %s", ReleaseUpdates.installed(this)), () -> checkUpdates(true)));
-        optionsList.addView(optionRow(tr("Reportar un problema"), tr("Log completo a GitHub"), () -> prepareReport(null)));
     }
 
     // ---- Options ---------------------------------------------------------------------------------------
@@ -469,63 +452,6 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    // ---- Updates and reports ---------------------------------------------------------------------------
-
-    private void checkUpdates(boolean manual) {
-        if (checkingUpdates) return;
-        checkingUpdates = true;
-        if (optionsList != null) refreshOptions();
-        ReleaseUpdates.check(this, manual, result -> {
-            checkingUpdates = false;
-            if (isFinishing() || isDestroyed()) return;
-            refreshOptions();
-            if (result.error != null) { if (manual) message(tr("Actualizaciones"), result.error); return; }
-            if (!ReleaseVersion.newer(result.tag, ReleaseUpdates.installed(this))) {
-                if (manual) message(tr("Actualizaciones"), tr("Tienes la versión %s. No hay una versión más reciente en GitHub.", ReleaseUpdates.installed(this)));
-                return;
-            }
-            android.content.SharedPreferences updates = ReleaseUpdates.prefs(this);
-            if (!manual && result.tag.equals(updates.getString("notified_tag", ""))) return;
-            updates.edit().putString("notified_tag", result.tag).apply();
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(tr("Nueva versión disponible: %s", result.tag))
-                    .setMessage(tr("Puedes descargarla desde GitHub o seguir jugando con esta versión. Instala el APK encima del actual para conservar tus partidas y ajustes."))
-                    .setPositiveButton(tr("Actualizar"), (dialog, which) -> openUrl(Uri.parse(result.url)))
-                    .setNegativeButton(tr("Más tarde"), null).show();
-        });
-    }
-
-    /**
-     * Builds the report ZIP, saves it to Download/NFSMW and opens a pre-filled GitHub issue. GitHub
-     * cannot take an attachment through the link, so the issue already carries a technical summary
-     * and the player is told where the ZIP is to attach it.
-     */
-    private void prepareReport(String crash) {
-        status.setText(tr("Preparando el registro…"));
-        worker.execute(() -> {
-            try {
-                File report = Diagnostics.createReport(this);
-                String location = Diagnostics.saveToDownloads(this, report);
-                Uri issue = Diagnostics.issueUri(this, crash, location);
-                main.post(() -> {
-                    refresh();
-                    new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                            .setTitle(tr("Reportar en GitHub"))
-                            .setMessage(tr("El registro completo se ha guardado en:\n%s\n\nSe abrirá la issue en GitHub con un resumen técnico ya escrito. Describe qué pasó y, si puedes, adjunta ese ZIP (GitHub no permite adjuntarlo automáticamente).", location))
-                            .setPositiveButton(tr("Abrir GitHub"), (dialog, which) -> openUrl(issue))
-                            .setNegativeButton(tr("Cancelar"), null).show();
-                });
-            } catch (Exception error) {
-                main.post(() -> { refresh(); message(tr("Reportar un problema"), tr("No se pudo preparar el registro: ") + error.getMessage()); });
-            }
-        });
-    }
-
-    private void openUrl(Uri uri) {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); }
-        catch (android.content.ActivityNotFoundException error) { message("GitHub", tr("No hay un navegador para abrir %s", uri)); }
-    }
-
     // ---- Launch ----------------------------------------------------------------------------------------
 
     private void play() {
@@ -652,13 +578,6 @@ public final class LauncherActivity extends Activity {
         bg.setStroke(dp(1), 0x44FF7A1A);
         card.setBackground(bg);
         return card;
-    }
-
-    // The ports' official developer channel.
-    static final String CHANNEL = "https://www.youtube.com/@daniel54bhp";
-    private void openChannel() {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(CHANNEL))); }
-        catch (android.content.ActivityNotFoundException e) { android.widget.Toast.makeText(this, CHANNEL, android.widget.Toast.LENGTH_LONG).show(); }
     }
 
     private Button actionButton(String text, boolean primary) {

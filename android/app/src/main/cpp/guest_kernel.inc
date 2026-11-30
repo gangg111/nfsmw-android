@@ -294,11 +294,13 @@ std::map<std::string,RegistryValue> gameRegistry;
 // The game keeps its video options in the registry (g_CarLodLevel,
 // g_RoadReflectionEnable, ...): Windows keeps them across launches, so they
 // are stored in the game folder. The launcher owns the install path and the
-// language; the render resolution and antialiasing are not restored, so a
-// value that crashes a GPU cannot crash every following start.
+// language; antialiasing is not restored, so a value that crashes a GPU cannot
+// crash every following start. g_racingresolution is kept: every one of its
+// modes is replaced by the launcher's render size (widescreen.c hooks at
+// 0x6C27F9..0x6C286C), so it only keeps the menu from falling back to 640x480.
 std::string registryFile(){return hostGameRoot+"/android_registry.dat";}
 bool registryPersisted(const std::string& name){
-    return name!="install dir"&&name!="language"&&name!="g_racingresolution"&&name!="g_fsaalevel";
+    return name!="install dir"&&name!="language"&&name!="g_fsaalevel";
 }
 void loadPersistedRegistry(){
     std::ifstream file(registryFile(),std::ios::binary);if(!file)return;
@@ -338,6 +340,8 @@ void registryOpen(uint32_t output,uint32_t argc){
         const char path[]="C:\\nfsmw\\";gameRegistry.emplace("install dir",RegistryValue{1,{std::begin(path),std::end(path)}});
         auto language=guestLanguage;language.push_back('\0');gameRegistry.emplace("language",RegistryValue{1,{language.begin(),language.end()}});
         loadPersistedRegistry();
+        // Resolution option 3 = 75% of the window (widescreen.c), the old launcher default.
+        if(!gameRegistry.count("g_racingresolution"))gameRegistry.emplace("g_racingresolution",RegistryValue{4,{3,0,0,0}});
     }
     uint32_t handle=nextRegistryHandle++;registryHandles.emplace(handle,true);write32(output,handle);ret(0,argc);
 }
