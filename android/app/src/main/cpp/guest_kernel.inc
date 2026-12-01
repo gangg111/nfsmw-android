@@ -189,7 +189,7 @@ void sleepEx(){
     while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);if(ms!=UINT32_MAX)ms-=chunk;}
     ret(0,2);
 }
-void exitProcess() {throw GuestStop("Guest requested ExitProcess("+std::to_string(arg(0))+") from "+hex(g_cur_func));}
+void exitProcess() {guestQuit=true;throw GuestStop("Guest requested ExitProcess("+std::to_string(arg(0))+") from "+hex(g_cur_func));}
 void debugString() {NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest: %s",guestString(arg(0)).c_str());ret(0,1);}
 void deleteGdiObject(){lastError=6;ret(0,1);} // No GDI-created objects are registered yet.
 std::map<uint32_t,uint32_t> timerPeriods;
@@ -373,7 +373,7 @@ void desktopHandle(){ret(desktopWindow,0);}
 // Speed.exe destroys its window on the way out (0x006DFA80, after "Quit"); the
 // Android surface stays with the activity, which closes with the process.
 // Reports showed the quit stop as "HLE pendiente: user32.dll!DestroyWindow".
-void destroyWindow(){ret(windows.count(arg(0))?1:0,1);}
+void destroyWindow(){if(!windows.count(arg(0))){ret(0,1);return;}guestQuit=true;throw GuestStop("Guest closed its window (player quit)");}
 void windowRect(){
     int32_t rectangle[4]={0,0,static_cast<int32_t>(displayWidth.load()),static_cast<int32_t>(displayHeight.load())};
     if(arg(0)!=desktopWindow){auto window=windows.find(arg(0));if(window==windows.end()){lastError=1400;ret(0,2);return;}auto& value=window->second;rectangle[0]=value.x;rectangle[1]=value.y;rectangle[2]=value.x+value.width;rectangle[3]=value.y+value.height;}

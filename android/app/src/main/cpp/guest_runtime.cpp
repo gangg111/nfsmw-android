@@ -164,6 +164,10 @@ std::string guestLanguage="Spanish";
 bool guestWidescreen=true;
 std::atomic<bool> stopRequested{false};
 std::atomic<bool> guestPaused{false};
+// memory exists before loadImage() commits the image pages; UI-thread readers wait for this.
+std::atomic<bool> guestImageLoaded{false};
+// The game asked to quit ("Quit": DestroyWindow, then ExitProcess); the activity closes.
+std::atomic<bool> guestQuit{false};
 std::chrono::steady_clock::time_point bootDeadline;
 std::string guestThreadFault;
 bool timerTestActive=false;std::vector<uint32_t> timerTestCalls;
@@ -912,6 +916,7 @@ std::string connectGuestRuntime(const char* executable) {
         configureD3D9Bridge(memory->base(),allocate,freeD3DGuest);
 #endif
         loadImage(executable);
+        guestImageLoaded=true;
         nfs_frontend_cursor_units(1);  // touch hands out the cursor in front-end units
         if(guestWidescreen){
             nfs_widescreen_init(hostGameRoot.c_str());
@@ -967,6 +972,15 @@ void setGuestPaused(bool paused) {
     }
 }
 bool guestDrivingControls() {return inputDrivingMode.load();}
+// The window procedure (0x6DB6C0) hands WM_CHAR to 0x5A95F0, which types into the frontend text field
+// object 0x91D4B0 (0x5A3790) only while its byte +0x410 (0x91D8C0) and dword +0x414 (0x91D8C4) are set.
+bool guestQuitRequested(){return guestQuit.load();}
+bool guestTextFieldActive() {
+    if(!guestImageLoaded.load())return false;
+    bool active=(read32(0x0091D8C0u)&0xffu)!=0&&read32(0x0091D8C4u)!=0;static bool last=false;
+    if(active!=last){last=active;__android_log_print(ANDROID_LOG_INFO,"NFSMW","Game text field %s",active?"active":"closed");}
+    return active;
+}
 std::mutex guestNoticeMutex;std::string guestNotice;
 void postGuestNotice(const std::string& text){std::lock_guard<std::mutex> lock(guestNoticeMutex);guestNotice=text;}
 std::string takeGuestNotice(){std::lock_guard<std::mutex> lock(guestNoticeMutex);std::string text;text.swap(guestNotice);return text;}

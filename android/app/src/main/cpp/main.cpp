@@ -315,6 +315,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nat
     __android_log_print(ANDROID_LOG_INFO,"NFSMW","Android touch DIK=%02x down=%d",unsigned(scan),int(down));
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeDrivingControls(JNIEnv*,jclass){return guestDrivingControls()?JNI_TRUE:JNI_FALSE;}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTextFieldActive(JNIEnv*,jclass){return guestTextFieldActive()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jstring JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTakeNotice(JNIEnv* env,jclass){
     std::string notice=takeGuestNotice();return notice.empty()?nullptr:env->NewStringUTF(notice.c_str());
 }
@@ -330,6 +331,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nat
     env->ReleaseStringChars(value,chars);
     typeGuestText(characters);
     __android_log_print(ANDROID_LOG_INFO,"NFSMW","Android text delivered to guest: %d characters",int(length));
+}
+// Direct typing from the system keyboard: printable ASCII and backspace (8), already filtered in Java;
+// 27 (Esc) comes from the overlay's X and cancels the game's text field.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTypeChars(JNIEnv* env,jclass,jintArray codes){
+    if(!codes)return;
+    jsize count=env->GetArrayLength(codes);std::vector<jint> values(static_cast<size_t>(count));
+    if(count)env->GetIntArrayRegion(codes,0,count,values.data());
+    std::vector<uint32_t> characters;
+    for(jint c:values)if(c==8||c==27||(c>=0x20&&c<0x7f))characters.push_back(uint32_t(c));
+    if(!characters.empty())typeGuestText(characters);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeLanguage(JNIEnv* env,jclass,jstring language){
     const char* value=env->GetStringUTFChars(language,nullptr);if(!value)return;
@@ -422,6 +433,7 @@ void android_main(android_app* app) {
         if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
         gamepad.setKeyEmulation(!guestGamepadInUse());gamepad.refresh(guestDrivingControls(),setPadKey);
         if (app->destroyRequested) break;
+        if(guestQuitRequested()&&!host.failed){host.failed=true;ANativeActivity_finish(app->activity);continue;}
         if (!host.resumed || !app->window || host.failed) continue;
         try {
             setD3D9HostWindow(app->window);

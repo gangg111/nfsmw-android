@@ -81,6 +81,8 @@ final class Lang {
         add("JUGAR", "PLAY", "JOGAR");
         add("Permitir acceso a memoria interna/nfsmw", "Allow access to internal storage/nfsmw", "Permitir acesso ao armazenamento interno/nfsmw");
         add("OPCIONES", "OPTIONS", "OPÇÕES");
+        add("OCULTAR", "HIDE", "OCULTAR");
+        add("MOSTRAR", "SHOW", "MOSTRAR");
         add("Se aplican al pulsar JUGAR.", "Applied when you press PLAY.", "Aplicadas ao tocar em JOGAR.");
         add("Carpetas del juego", "Game folders", "Pastas do jogo");
         add("Faltan carpetas: %s", "Missing folders: %s", "Pastas faltando: %s");

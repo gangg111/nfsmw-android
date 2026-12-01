@@ -53,6 +53,8 @@ public final class GameActivity extends NativeActivity {
     private Runnable statusHideTask;
     private static native void nativeKey(int scan, boolean down);
     private static native boolean nativeDrivingControls();
+    private static native boolean nativeTextFieldActive();
+    private boolean textFieldActive;
     private static native boolean nativeGamepadUsed();
     private static native String nativeTakeNotice();
     private final boolean[] touchKeys=new boolean[256],sentKeys=new boolean[256];
@@ -79,7 +81,16 @@ public final class GameActivity extends NativeActivity {
         boolean held=touchKeys[scan]||(scan==0xcb&&tiltLeft)||(scan==0xcd&&tiltRight);
         if(sentKeys[scan]!=held) {sentKeys[scan]=held;nativeKey(scan,held);}
     }
-    private void setTouchKey(int scan,boolean down) {touchKeys[scan]=down;sendCombinedKey(scan);}
+    private void setTouchKey(int scan,boolean down) {
+        // The game's text field (0x5A3790) cancels only on the typed character 27, not on the DirectInput
+        // Escape key: with the field open, X types Esc into it instead (and puts the keyboard away).
+        if(scan==0x01&&(down?nativeTextFieldActive():escTyped)) {
+            if(down){escTyped=true;nativeTypeChars(new int[]{27});hideTyping();}else escTyped=false;
+            return;
+        }
+        touchKeys[scan]=down;sendCombinedKey(scan);
+    }
+    private boolean escTyped;
     private void setTiltKeys(boolean left,boolean right) {tiltLeft=left;tiltRight=right;sendCombinedKey(0xcb);sendCombinedKey(0xcd);}
     private void updateTiltSensor() {
         if(tiltSensors==null)return;tiltSensors.unregisterListener(tiltListener);setTiltKeys(false,false);
@@ -100,7 +111,7 @@ public final class GameActivity extends NativeActivity {
             public void onProgressChanged(android.widget.SeekBar bar,int progress,boolean user) {label.setText(tr("Sensibilidad: %s×",(progress+10)/10f));}
         });
         TextView help=new TextView(this);help.setText(tr("Sostén el celular en tu posición de juego al aplicar. La inclinación activa izquierda/derecha; los pedales siguen siendo táctiles."));form.addView(help);
-        new AlertDialog.Builder(this).setTitle(tr("Conducción por inclinación")).setView(form)
+        new GameDialog(this).setTitle(tr("Conducción por inclinación")).setView(form)
                 .setPositiveButton(tr("Aplicar y calibrar"),(dialog,which)->{
                     tiltEnabled=enabled.isChecked();tiltInvert=invert.isChecked();tiltSensitivity=(sensitivity.getProgress()+10)/10f;
                     options.edit().putBoolean("tilt.enabled",tiltEnabled).putBoolean("tilt.invert",tiltInvert).putFloat("tilt.sensitivity",tiltSensitivity).apply();
@@ -153,6 +164,10 @@ public final class GameActivity extends NativeActivity {
         @Override public void run() {
             if(!foreground||touchControls==null)return;
             touchControls.setGameMode(nativeDrivingControls());
+            // The game's text field closed (name confirmed, screen left): put the keyboard away too.
+            boolean field=nativeTextFieldActive();
+            if(textFieldActive&&!field)hideTyping();
+            textFieldActive=field;
             // Playing on with the pad after a touch revealed the controls hides them again.
             if(nativeGamepadUsed())touchControls.gamepadUsed();
             String notice=nativeTakeNotice();
@@ -161,10 +176,11 @@ public final class GameActivity extends NativeActivity {
         }
     };
     private void showNotice(String title,String text){
-        new android.app.AlertDialog.Builder(this,android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        new GameDialog(this)
                 .setTitle(title).setMessage(text).setPositiveButton(tr("Aceptar"),null).show();
     }
     private static native void nativeTypeText(String value, boolean replace);
+    private static native void nativeTypeChars(int[] codes);
     private static native void nativePointer(float x, float y, int phase);
     private static native void nativeLanguage(String language);
     private static native void nativeResolution(int width, int height);
@@ -182,7 +198,7 @@ public final class GameActivity extends NativeActivity {
         GameOptions.Option option=GameOptions.find(GameOptions.FPS);
         String saved=GameOptions.get(this,GameOptions.FPS);int selected=0;
         for(int i=0;i<option.values.length;i++)if(option.values[i].equals(saved))selected=i;
-        new AlertDialog.Builder(this).setTitle(tr(option.title))
+        new GameDialog(this).setTitle(tr(option.title))
                 .setSingleChoiceItems(Lang.t(this,option.labels),selected,(dialog,which)->{
                     GameOptions.set(this,GameOptions.FPS,option.values[which]);
                     nativeFrameLimit(Integer.parseInt(option.values[which]));dialog.dismiss();
@@ -190,36 +206,42 @@ public final class GameActivity extends NativeActivity {
     }
     private String tr(String spanish,Object... args) {return Lang.t(this,spanish,args);}
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private DirectTyping typing;
+    private boolean swallowTap;
+    /** Keyboard button: the system keyboard slides up and types straight into the game's text field;
+     *  pressing it again (or Enter/Done on the keyboard) puts the keyboard away. */
     private void showTextInput() {
-        EditText name = new EditText(this);
-        name.setSingleLine(true);
-        name.setHint(tr("Nombre, correo o contraseña"));
-        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(40)});
-        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD |
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        name.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        CheckBox replace = new CheckBox(this);
-        replace.setText(tr("Reemplazar el nombre actual"));replace.setChecked(true);
-        LinearLayout form = new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(20), 0, dp(20), 0);form.addView(name);form.addView(replace);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(tr("Escribir en el juego"))
-                .setView(form)
-                .setNegativeButton(tr("Cancelar"),null)
-                .setPositiveButton(tr("Escribir"), null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
-            String value = name.getText().toString();
-            if (value.isEmpty() || !value.matches("[A-Za-z0-9 .,=/;_+?:!@#$%&*()-]{1,40}")) {
-                name.setError(tr("Hasta 40 caracteres: letras sin tildes, números y . , - _ @ + ! # $ % & * ( ) = ? / ; :"));
-                return;
-            }
-            nativeTypeText(value, replace.isChecked());
-            dialog.dismiss();
-        }));
-        dialog.show();
-        name.requestFocus();
-        dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        if(typing==null){
+            typing=new DirectTyping(this,new DirectTyping.Sink(){
+                @Override public void characters(int[] codes){nativeTypeChars(codes);}
+                @Override public void enter(){
+                    nativeKey(0x1c,true);typing.postDelayed(()->nativeKey(0x1c,false),80);hideTyping();
+                }
+            });
+            addContentView(typing,new ViewGroup.LayoutParams(1,1));
+        }
+        if(typing.hasFocus()){hideTyping();return;}
+        showTyping();
+    }
+    private void showTyping(){
+        if(typing==null){showTextInput();return;}
+        android.view.inputmethod.InputMethodManager ime=
+                (android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+        boolean focused=typing.requestFocus();
+        typing.post(()->{
+            // The touch landed on the controls popup, not this window, so ask firmly: the IME otherwise
+            // treats an implicit request without a touch on the target as optional.
+            boolean shown=ime.showSoftInput(typing,android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+            if(Build.VERSION.SDK_INT>=30){android.view.WindowInsetsController insets=getWindow().getInsetsController();
+                if(insets!=null)insets.show(android.view.WindowInsets.Type.ime());}
+            android.util.Log.i("NFSMW","Typing: keyboard requested, focus="+focused+" shown="+shown);
+        });
+    }
+    private void hideTyping(){
+        if(typing==null)return;
+        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+                .hideSoftInputFromWindow(typing.getWindowToken(),0);
+        typing.clearFocus();
     }
     @Override protected void onCreate(Bundle saved) {
         // NetBIOS supplies the PC game's machine identity. Keep a random ID
@@ -233,6 +255,8 @@ public final class GameActivity extends NativeActivity {
         }
         nativeNetworkIdentity(identity);
         super.onCreate(saved);
+        // NativeActivity asks for adjustResize; the keyboard must slide over the game, not shrink it.
+        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         inputManager=(android.hardware.input.InputManager)getSystemService(INPUT_SERVICE);
         tiltSensors=(android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
         tiltSensor=tiltSensors==null?null:tiltSensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER);
@@ -278,10 +302,21 @@ public final class GameActivity extends NativeActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, false);
         statusWindow.setTouchable(false);
         touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions);
-        touchControls.setPointer(GameActivity::nativePointer);
+        // The game treats a click on its text field as confirming it, so that tap is kept from the game:
+        // the whole gesture (down, moves, up) only brings the keyboard up. Once the keyboard is out,
+        // taps reach the game again (its buttons, or a click to confirm).
+        touchControls.setPointer((x,y,phase)->{
+            if(phase==0)swallowTap=nativeTextFieldActive()&&(typing==null||!typing.hasFocus());
+            if(swallowTap){if(phase==0)showTyping();return;}
+            nativePointer(x,y,phase);
+        });
         controlsWindow = new PopupWindow(touchControls, ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT, false);
         controlsWindow.setClippingEnabled(false);
+        // A non-focusable popup is stacked above the soft keyboard and would take its taps (they reached the
+        // game as mouse clicks, confirming the text field); keep it below the keyboard and never resized by it.
+        controlsWindow.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+        controlsWindow.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
     }
     public void setStatus(String message) {
         android.util.Log.i("NFSMW", "Status: " + message);

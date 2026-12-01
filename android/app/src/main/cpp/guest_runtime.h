@@ -11,6 +11,10 @@ void noteGuestWindowSize(unsigned width,unsigned height);
 void setGuestKey(unsigned scan,bool down);
 void clearGuestInput();
 bool guestDrivingControls();
+/** A game text field (profile name and the like) is waiting for typed characters. */
+bool guestTextFieldActive();
+/** The game quit on its own (exit menu); the activity should finish. */
+bool guestQuitRequested();
 // A message for the player that does not stop the game (shown by GameActivity); empty when none.
 std::string takeGuestNotice();
 // Physical gamepad seen by the game as a DirectInput joystick: axes X, Y, Z
