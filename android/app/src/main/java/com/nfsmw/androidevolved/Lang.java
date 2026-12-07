@@ -6,14 +6,16 @@ import java.util.HashMap;
 import java.util.Locale;
 
 /**
- * Launcher and touch-control texts in Spanish, English or Portuguese, chosen with the flags on the first
+ * Launcher and touch-control texts in Spanish, English, Portuguese, Polish and the game's other languages (LangMore), chosen with the flags on the first
  * launch. The Spanish text is the key: a missing translation shows the Spanish original. The choice is
  * stored in the launcher preferences, which the :game process reads when it starts.
  */
 final class Lang {
     static final String ES = "es", EN = "en", PT = "pt", PL = "pl";
     /** {code, flag, name}, in the order of the picker. */
-    static final String[][] CHOICES = {{ES, "🇪🇸", "Español"}, {EN, "🇬🇧", "English"}, {PT, "🇧🇷", "Português"}, {PL, "🇵🇱", "Polski"}};
+    static final String[][] CHOICES = {{ES, "🇪🇸", "Español"}, {EN, "🇬🇧", "English"}, {PT, "🇧🇷", "Português"}, {PL, "🇵🇱", "Polski"},
+            {"de", "🇩🇪", "Deutsch"}, {"fr", "🇫🇷", "Français"}, {"it", "🇮🇹", "Italiano"}, {"nl", "🇳🇱", "Nederlands"},
+            {"sv", "🇸🇪", "Svenska"}, {"da", "🇩🇰", "Dansk"}, {"fi", "🇫🇮", "Suomi"}, {"ko", "🇰🇷", "한국어"}, {"zh", "🇹🇼", "繁體中文"}};
     private static final String PREFS = "nfsmw_launcher", KEY = "launcher_language";
     private static String current;
     private static final HashMap<String, String[]> TEXTS = new HashMap<>();
@@ -35,7 +37,8 @@ final class Lang {
         if (current.isEmpty()) {
             // Before the choice: follow the phone, Spanish otherwise.
             String phone = Locale.getDefault().getLanguage();
-            return phone.equals(EN) || phone.equals(PT) || phone.equals(PL) ? phone : ES;
+            for (String[] choice : CHOICES) if (choice[0].equals(phone)) return phone;
+            return ES;
         }
         return current;
     }
@@ -57,7 +60,10 @@ final class Lang {
         String code = code(context);
         if (code.equals(PL) && POLISH.containsKey(spanish)) text = POLISH.get(spanish);
         else if (!code.equals(ES)) {
-            // Polish without a translation falls back to English.
+            int more = java.util.Arrays.asList(LangMore.CODES).indexOf(code);
+            String[] other = more < 0 ? null : LangMore.TEXTS.get(spanish);
+            if (other != null) return args.length == 0 ? other[more] : String.format(Locale.ROOT, other[more], args);
+            // Polish and the other languages without a translation fall back to English.
             String[] translated = TEXTS.get(spanish);
             if (translated != null) text = code.equals(PT) ? translated[1] : translated[0];
         }
