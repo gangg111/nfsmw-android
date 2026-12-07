@@ -84,9 +84,25 @@ final class GameOptions {
         return value != null && value.length() <= 253 && value.matches("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*");
     }
 
-    /** The game's language folder name (LANGUAGES/<file>.bin) chosen in the launcher. */
+    /** The game's language folder name (LANGUAGES/<file>.bin) chosen in the launcher. Until the player picks
+     *  one: the language baked in by the builder (R.string.nfs_game_language), else the phone's, when the
+     *  game folder has it; English, else Spanish, otherwise. */
     static String language(Context context) {
-        return prefs(context).getString(LANGUAGE, "Spanish");
+        String saved = prefs(context).getString(LANGUAGE, null);
+        if (saved != null) return saved;
+        java.io.File root = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "nfsmw");
+        String baked = context.getString(R.string.nfs_game_language);
+        if (!baked.isEmpty() && hasLanguage(root, baked)) return baked;
+        String[][] phone = {{"es", "Spanish"}, {"en", "English"}, {"fr", "French"}, {"de", "German"}, {"it", "Italian"},
+                {"nl", "Dutch"}, {"sv", "Swedish"}, {"da", "Danish"}, {"fi", "Finnish"}, {"pl", "Polish"}, {"ko", "Korean"},
+                {"zh", "Chinese"}};
+        String code = java.util.Locale.getDefault().getLanguage();
+        for (String[] language : phone) if (language[0].equals(code) && hasLanguage(root, language[1])) return language[1];
+        return hasLanguage(root, "English") ? "English" : "Spanish";
+    }
+
+    private static boolean hasLanguage(java.io.File root, String name) {
+        return new java.io.File(root, "LANGUAGES/" + name + ".bin").isFile();
     }
 
     /** Render size for the selected resolution on a display of width × height (landscape). */

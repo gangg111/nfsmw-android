@@ -110,6 +110,9 @@ final class Lang {
                 "The files are inside \"%s\": move its contents directly into internal storage/nfsmw.",
                 "Os arquivos estão em \"%s\": mova o conteúdo diretamente para o armazenamento interno/nfsmw.");
         add("Falta LANGUAGES/<idioma>.bin", "LANGUAGES/<language>.bin is missing", "Falta LANGUAGES/<idioma>.bin");
+        add("Copiando los archivos del juego…", "Copying the game files…", "Copiando os arquivos do jogo…");
+        add("Copiando los archivos del juego: %d%%", "Copying the game files: %d%%", "Copiando os arquivos do jogo: %d%%");
+        add("No se pudieron copiar los archivos del juego: %s", "Copying the game files failed: %s", "Não foi possível copiar os arquivos do jogo: %s");
         add("Driver Vulkan", "Vulkan driver", "Driver Vulkan");
         add("Del sistema", "System", "Do sistema");
         add("Probar driver", "Test driver", "Testar driver");
@@ -347,6 +350,9 @@ final class Lang {
         pl("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/nfsmw.",
                 "Pliki są w „%s”: przenieś jego zawartość bezpośrednio do pamięci wewnętrznej/nfsmw.");
         pl("Falta LANGUAGES/<idioma>.bin", "Brakuje LANGUAGES/<język>.bin");
+        pl("Copiando los archivos del juego…", "Kopiowanie plików gry…");
+        pl("Copiando los archivos del juego: %d%%", "Kopiowanie plików gry: %d%%");
+        pl("No se pudieron copiar los archivos del juego: %s", "Nie udało się skopiować plików gry: %s");
         pl("Driver Vulkan", "Sterownik Vulkan");
         pl("Del sistema", "Systemowy");
         pl("Probar driver", "Testuj sterownik");

@@ -360,7 +360,8 @@ bool Engine::preflight() {
     hasServerDll_ = exists(options_.gameDir + L"\\server.dll");
     if (!hasServerDll_) log("server.dll: brak, hostowanie LAN bedzie niedostepne");
 
-    double needed = diskNeededGb(w);
+    double needed = diskNeededGb(w, options_.gameDir, options_.bundleData);
+    if (needed < 0) return fail(T(S::ErrorDataTooBig));
     if (diskFreeGb(w) < needed) return fail(T(S::ErrorDiskSpace) + std::to_wstring((int)needed + 1) + L" GB");
     return true;
 }
@@ -381,15 +382,37 @@ std::wstring Engine::d3dxPath() {
     return exists(path) ? path : std::wstring();
 }
 
+std::vector<GameLanguage> gameLanguages(const std::wstring& gameDir) {
+    // {label, LANGUAGES/<name>.bin}: the languages Most Wanted's PC release ships, in the launcher's order.
+    static const GameLanguage all[] = {
+        {L"Español", L"Spanish"}, {L"English", L"English"}, {L"Français", L"French"}, {L"Deutsch", L"German"},
+        {L"Italiano", L"Italian"}, {L"Nederlands", L"Dutch"}, {L"Svenska", L"Swedish"}, {L"Dansk", L"Danish"},
+        {L"Suomi", L"Finnish"}, {L"Polski", L"Polish"}, {L"한국어", L"Korean"}, {L"中文", L"Chinese"}};
+    std::vector<GameLanguage> found;
+    if (gameDir.empty()) return found;
+    for (const auto& language : all)
+        if (exists(gameDir + L"\\LANGUAGES\\" + language.name + L".bin")) found.push_back(language);
+    return found;
+}
+
 bool Engine::d3dxSupported() {
     std::wstring path = d3dxPath();
     return !path.empty() && sha256File(path) == kD3dxSha256;
 }
 
-double Engine::diskNeededGb(const std::wstring& workDir) {
+double Engine::diskNeededGb(const std::wstring& workDir, const std::wstring& gameDir, bool bundleData) {
     // Measured on a full build: SDK and NDK 2.8 GB, the two ports' sources and the translated
     // code 1.5 GB, the native build 6.5 GB, tools and Gradle's cache about 1.5 GB.
-    return exists(workDir + L"\\tools\\android-sdk\\ndk") ? 10.0 : 13.0;
+    double needed = exists(workDir + L"\\tools\\android-sdk\\ndk") ? 10.0 : 13.0;
+    if (bundleData) {
+        // The game data go into the APK (a zip of at most 4 GB) and pass through Gradle's build folder.
+        uint64_t game = 0; std::error_code e;
+        for (auto& entry : fs::recursive_directory_iterator(gameDir, e))
+            if (entry.is_regular_file(e)) game += entry.file_size(e);
+        if (game > 3800ull << 20) return -1;
+        needed += 2.0 * game / (1 << 30);
+    }
+    return needed;
 }
 
 double Engine::diskFreeGb(const std::wstring& workDir) {
@@ -402,7 +425,7 @@ double Engine::diskFreeGb(const std::wstring& workDir) {
 // holding other files keeps them, and the folder itself goes only when nothing else is left.
 uint64_t Engine::removeWorkFiles(const std::wstring& workDir) {
     uint64_t freed = 0; std::error_code e;
-    for (const wchar_t* part : {L"tools", L"cache", L"src", L"tmp", L"gradle", L"builder.log"}) {
+    for (const wchar_t* part : {L"tools", L"cache", L"src", L"tmp", L"gradle", L"bundle", L"builder.log"}) {
         fs::path path = fs::path(workDir) / part;
         if (fs::is_directory(path, e)) {
             for (auto& entry : fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, e))
@@ -910,13 +933,25 @@ bool Engine::gradle() {
     if (!options_.iconPath.empty() && !applyIcon()) return false;
     if (!writeText(android + L"\\local.properties", "sdk.dir=" + narrow(forward(sdk_)) + "\n")) return fail(T(S::ErrorGradle));
     std::wstring extra;
+    if (options_.bundleData) {
+        setStatus(T(S::StatusBundle));
+        std::wstring bundle = options_.workDir + L"\\bundle";
+        if (exec(quote(python_ + L"\\python.exe") + L" scripts\\stage_bundle_data.py " + quote(options_.gameDir) + L" " + quote(bundle), port_) != 0)
+            return fail(T(S::ErrorBundle));
+        // The APK packager holds whole asset files in memory and packs several at once; MW has files
+        // of over 500 MB, so the default 2 GB heap runs out (OutOfMemoryError in packageRelease).
+        extra = L" -Dorg.gradle.jvmargs=-Xmx6g -PnfsBundleData=" + quote(forward(bundle));
+    }
     // The player's own Lossless.dll goes into the APK (the frame generator's shaders come from it).
     if (!options_.losslessDll.empty()) {
         if (!exists(options_.losslessDll)) return fail(T(S::ErrorLossless));
         extra += L" -PnfsLosslessDll=" + quote(forward(options_.losslessDll));
     }
+    // The game's language chosen in the builder; without it the game follows the phone's language.
+    if (!options_.gameLanguage.empty()) extra += L" -PnfsGameLanguage=" + quote(options_.gameLanguage);
     std::wstring arguments = L"assembleRelease --no-daemon --console=plain -PnfsSigning=" +
-                             quote(forward(tmp_ + L"\\signing\\signing.properties")) + extra;
+                             quote(forward(tmp_ + L"\\signing\\signing.properties")) + extra +
+                             (options_.diagnostics ? L" -PnfsDiagnostics=ON" : L"");
     // Gradle prints no compile progress: count the object files this run wrote against the
     // ones build.ninja (written by the CMake configure) lists.
     std::atomic<bool> building{true};
@@ -950,12 +985,14 @@ bool Engine::deliver() {
     std::wstring folder = knownFolder(FOLDERID_Documents) + L"\\NFSMW Android";
     makeDirs(folder);
     std::wstring name = L"NFSMW-Android-" + (versionName_.empty() ? std::wstring(L"build") : versionName_) +
-                        (options_.losslessDll.empty() ? L"" : L"-lsfg") + L".apk";
+                        (options_.bundleData ? L"-full" : L"") + (options_.losslessDll.empty() ? L"" : L"-lsfg") +
+                        (options_.diagnostics ? L"-diagnostics" : L"") + L".apk";
     std::wstring target = folder + L"\\" + name;
     if (!CopyFileW(apkBuilt_.c_str(), (target + L".part").c_str(), FALSE) ||
         !MoveFileExW((target + L".part").c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return fail(T(S::ErrorDeliver));
     std::lock_guard<std::mutex> lock(mutex_);
     state_.apkPath = target;
+    state_.diagnostics = options_.diagnostics;
     return true;
 }

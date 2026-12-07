@@ -132,6 +132,11 @@ target_include_directories(nfsmw_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(nfsmw_android PRIVATE "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFS_ROOT}/src/runtime" "${NFSU2_ROOT}/src/runtime")
 target_compile_definitions(nfsmw_android PRIVATE RECOMP_STRICT_ICALL RECOMP_X87_WINDOW)
+# The builder's Diagnostics row: the game's log goes to Download/NFSMW, where the player can send it.
+option(NFS_DIAGNOSTICS "Diagnostic build, game.log in Download/NFSMW" OFF)
+if(NFS_DIAGNOSTICS)
+    target_compile_definitions(nfsmw_android PRIVATE NFS_DIAGNOSTICS)
+endif()
 if(NFS_HOST_DIVERGENCE)
     target_compile_definitions(nfsmw_android PRIVATE NFS_HOST_DIVERGENCE)
 endif()

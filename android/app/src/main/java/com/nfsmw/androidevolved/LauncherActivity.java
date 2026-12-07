@@ -61,11 +61,10 @@ public final class LauncherActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
-        // Local build: no launcher menu. English launcher texts (only seen when files or access are
-        // missing), Polish game, no language picker, update check or release notes; the game starts
-        // on its own once the files are readable.
+        // No launcher menu. English launcher texts (only seen when files or access are missing), the game
+        // in the language the builder baked in or the phone's (GameOptions.language), no language picker,
+        // update check or release notes; the game starts on its own once the files are readable.
         if (!Lang.chosen(this)) Lang.set(this, Lang.EN);
-        GameOptions.prefs(this).edit().putString(GameOptions.LANGUAGE, "Polish").apply();
         // Once: 120 FPS asked the system for 8.3 ms frames and the phone ran hot; 60 is the new default.
         if (!GameOptions.prefs(this).getBoolean("fps60_once", false))
             GameOptions.prefs(this).edit().putString(GameOptions.FPS, "60").putBoolean("fps60_once", true).apply();
@@ -82,7 +81,8 @@ public final class LauncherActivity extends Activity {
             return false;
         }
         File root = gameRoot();
-        if (!new File(root, "Speed.exe").isFile() || !new File(root, "LANGUAGES/Polish.bin").isFile()) return false;
+        if (installingData || (BundledData.present(this) && !BundledData.installed(this, root))) return false;
+        if (!new File(root, "Speed.exe").isFile() || !new File(root, "LANGUAGES/" + GameOptions.language(this) + ".bin").isFile()) return false;
         launched = true;
         launch();
         finish();
@@ -176,9 +176,43 @@ public final class LauncherActivity extends Activity {
         return screen;
     }
 
+    private boolean installingData;
+    private String dataError;
+
+    /** An APK built with the game data in it: copy the bundled game files to the game root once. */
+    private boolean installBundledData(File root) {
+        if (installingData) return true;
+        if (!BundledData.present(this) || BundledData.installed(this, root)) return false;
+        if (dataError != null) { status.setText(tr("No se pudieron copiar los archivos del juego: %s", dataError)); return true; }
+        installingData = true;
+        status.setText(tr("Copiando los archivos del juego…"));
+        new Thread(() -> {
+            long[] shown = {-1};
+            try {
+                BundledData.install(this, root, (done, total) -> {
+                    long percent = total > 0 ? done * 100 / total : 0;
+                    if (percent == shown[0]) return;
+                    shown[0] = percent;
+                    main.post(() -> status.setText(tr("Copiando los archivos del juego: %d%%", percent)));
+                });
+            } catch (Exception e) {
+                dataError = String.valueOf(e.getMessage());
+            }
+            main.post(() -> { installingData = false; if (!autoLaunch()) refresh(); });
+        }, "bundled-data").start();
+        return true;
+    }
+
     private void refresh() {
         boolean allowed = allowed();
         File root = gameRoot();
+        if (allowed && installBundledData(root)) {
+            checksList.removeAllViews();
+            play.setEnabled(false);
+            play.setAlpha(.45f);
+            access.setVisibility(View.GONE);
+            return;
+        }
         checksList.removeAllViews();
         boolean exe = allowed && new File(root, "Speed.exe").isFile();
         addCheck("Speed.exe", exe, true);

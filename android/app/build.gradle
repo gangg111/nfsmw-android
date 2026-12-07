@@ -11,9 +11,22 @@ android {
         versionName '0.1.17'
         // -PnfsAbi=armeabi-v7a builds the separate 32-bit APK.
         ndk { abiFilters(project.findProperty('nfsAbi') ?: 'arm64-v8a') }
+        // -PnfsGameLanguage=<LANGUAGES/<name>.bin, e.g. German> (the builder's Game language row): the game
+        // starts in that language when the player's copy has it; empty follows the phone's language.
+        resValue 'string', 'nfs_game_language', (project.findProperty('nfsGameLanguage') ?: '').toString()
         // -PnfsHostDivergence=ON: diagnostic build, see NFS_HOST_DIVERGENCE in CMakeLists.txt.
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static',
-            "-DNFS_HOST_DIVERGENCE=${project.findProperty('nfsHostDivergence') ?: 'OFF'}" } }
+            "-DNFS_HOST_DIVERGENCE=${project.findProperty('nfsHostDivergence') ?: 'OFF'}",
+            // -PnfsDiagnostics=ON: the game's log in Download/NFSMW, see NFS_DIAGNOSTICS in CMakeLists.txt.
+            "-DNFS_DIAGNOSTICS=${project.findProperty('nfsDiagnostics') ?: 'OFF'}" } }
+    }
+    // -PnfsBundleData=<dir holding game/manifest.txt and game/...> (scripts/stage_bundle_data.py, the builder's
+    // "Game data in APK: Yes") packs the owner's game files into the APK; the launcher copies them to nfsmw.
+    if (project.hasProperty('nfsBundleData')) {
+        sourceSets { main { assets.srcDirs += project.property('nfsBundleData') } }
+        // Stored, not deflated: the files are already compressed and are streamed once.
+        androidResources { noCompress += ''; ignoreAssetsPattern '!.svn:!.git' }
+        defaultConfig { versionNameSuffix '-full' }
     }
     // Owner's private build only: -PnfsLosslessDll=<path to Lossless.dll> carries the player's own Lossless
     // Scaling library in the APK (assets/lossless/Lossless.dll) for the frame generator. Never for an APK

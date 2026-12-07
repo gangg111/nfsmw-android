@@ -27,7 +27,14 @@ struct BuildOptions {
     // The Underground 2 port the build uses: empty takes the repository and commit the port names in
     // config/nfsu2_source.txt; set (--u2-source) it replaces the repository, the commit stays.
     std::wstring u2Repo;
+    bool bundleData = false;             // the game files go into the APK, copied to nfsmw on the first start
+    bool diagnostics = false;            // diagnostic build: game.log in Download/NFSMW
+    std::wstring gameLanguage;           // LANGUAGES/<name>.bin the game starts in ("German", ...), empty: the phone's
 };
+
+// A language the player's game folder has: the label shown in the builder and the bank's name.
+struct GameLanguage { std::wstring label, name; };
+std::vector<GameLanguage> gameLanguages(const std::wstring& gameDir);
 
 struct EngineSnapshot {
     std::vector<StepInfo> steps;
@@ -37,6 +44,7 @@ struct EngineSnapshot {
     std::wstring error;    // why the build failed
     std::wstring apkPath;  // the result, in Documents
     std::wstring logPath;
+    bool diagnostics = false;  // the APK was built with diagnostics (its log is in Download/NFSMW)
 };
 
 struct ReleaseAsset {
@@ -61,8 +69,8 @@ public:
     // it, so the build translates it too. Empty when Windows has none.
     static std::wstring d3dxPath();
     static bool d3dxSupported();
-    // GB a build needs in workDir (less once the SDK is there).
-    static double diskNeededGb(const std::wstring& workDir);
+    // GB a build needs in workDir (less once the SDK is there), -1 when the game data are too large for an APK.
+    static double diskNeededGb(const std::wstring& workDir, const std::wstring& gameDir, bool bundleData);
     static double diskFreeGb(const std::wstring& workDir);
     static uint64_t removeWorkFiles(const std::wstring& workDir);  // bytes freed
     // Self-update: the newest builder-vX.Y.Z release and its .exe, and a download kept only when its

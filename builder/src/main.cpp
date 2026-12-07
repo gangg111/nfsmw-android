@@ -15,6 +15,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <xinput.h>
+#include <hidsdi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "xinput.lib")
+#pragma comment(lib, "hid.lib")
 
 #ifndef BUILDER_SOURCE_REPO
 #define BUILDER_SOURCE_REPO L"https://github.com/gangg111/nfsmw-android.git"
@@ -194,7 +196,8 @@ public:
 
     void init() {
         gameDir = readSetting(L"game"); workDir = readSetting(L"work"); icon = readSetting(L"icon");
-        losslessDll = readSetting(L"lossless");
+        losslessDll = readSetting(L"lossless"); gameLanguage = readSetting(L"language");
+        bundle = readSetting(L"bundle") == L"1"; diagnostics = readSetting(L"diagnostics") == L"1";
         if (workDir.empty()) workDir = defaultWorkDir();
         recheck();
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
@@ -243,15 +246,109 @@ public:
         if (!IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    // An Xbox-style pad works the menus like the keyboard: d-pad or left stick moves, A confirms,
-    // B goes back, Start builds. Only presses count (edges), so a held button does not repeat.
+    // Pads that are not XInput (DualSense, DualShock 4, Switch Pro, GameSir and 8BitDo in DirectInput
+    // mode) arrive as HID reports through Raw Input. Each report is turned into the same XInput button
+    // word: the hat switch and the left stick become the d-pad, the confirm, back and start buttons
+    // become A, B and Start. Xbox pads also show up here; their device name holds "IG_", and they are
+    // skipped because XInput already reads them.
+    struct HidPad { std::vector<BYTE> preparsed; bool xinput = false; DWORD vendor = 0; WORD buttons = 0; };
+    std::vector<std::pair<HANDLE, HidPad>> hidPads;
+    void registerRawPads() {
+        RAWINPUTDEVICE devices[2] = {{0x01, 0x04, RIDEV_DEVNOTIFY, hwnd}, {0x01, 0x05, RIDEV_DEVNOTIFY, hwnd}};  // joystick, gamepad
+        RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE));
+    }
+    HidPad* hidPad(HANDLE device) {
+        for (auto& p : hidPads) if (p.first == device) return &p.second;
+        HidPad pad;
+        UINT size = 0;
+        GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, nullptr, &size);
+        std::wstring name(size, L'\0');
+        if (size && GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, name.data(), &size) != UINT(-1)) {
+            for (auto& c : name) c = towupper(c);
+            pad.xinput = name.find(L"IG_") != std::wstring::npos;
+        }
+        RID_DEVICE_INFO info{sizeof info}; size = sizeof info;
+        if (GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size) != UINT(-1) && info.dwType == RIM_TYPEHID)
+            pad.vendor = info.hid.dwVendorId;
+        size = 0;
+        GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, nullptr, &size);
+        pad.preparsed.resize(size);
+        if (!size || GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, pad.preparsed.data(), &size) == UINT(-1)) pad.preparsed.clear();
+        hidPads.emplace_back(device, std::move(pad));
+        return &hidPads.back().second;
+    }
+    void rawInput(HRAWINPUT handle) {
+        UINT size = 0;
+        GetRawInputData(handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
+        std::vector<BYTE> buffer(size);
+        if (!size || GetRawInputData(handle, RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) != size) return;
+        auto* raw = reinterpret_cast<RAWINPUT*>(buffer.data());
+        if (raw->header.dwType != RIM_TYPEHID || !raw->header.hDevice) return;
+        HidPad* pad = hidPad(raw->header.hDevice);
+        if (pad->xinput || pad->preparsed.empty()) return;
+        auto data = reinterpret_cast<PHIDP_PREPARSED_DATA>(pad->preparsed.data());
+        HIDP_CAPS caps{};
+        if (HidP_GetCaps(data, &caps) != HIDP_STATUS_SUCCESS) return;
+        // Button numbers by maker: Sony puts Cross on 2, Circle on 3 and Options on 10; Nintendo puts
+        // A on 2 and B on 1; DirectInput pads number A as 1 and B as 2. Start is 10 on all of them.
+        USAGE confirm = 1, back = 2, start = 10;
+        if (pad->vendor == 0x054C) { confirm = 2; back = 3; }
+        else if (pad->vendor == 0x057E) { confirm = 2; back = 1; }
+        std::vector<HIDP_VALUE_CAPS> values(caps.NumberInputValueCaps);
+        USHORT valueCount = caps.NumberInputValueCaps;
+        if (valueCount) HidP_GetValueCaps(HidP_Input, values.data(), &valueCount, data);
+        for (DWORD r = 0; r < raw->data.hid.dwCount; ++r) {
+            auto report = reinterpret_cast<PCHAR>(raw->data.hid.bRawData + r * raw->data.hid.dwSizeHid);
+            ULONG reportSize = raw->data.hid.dwSizeHid;
+            WORD now = 0;
+            std::vector<USAGE> usages(HidP_MaxUsageListLength(HidP_Input, HID_USAGE_PAGE_BUTTON, data));
+            ULONG count = ULONG(usages.size());
+            if (count && HidP_GetUsages(HidP_Input, HID_USAGE_PAGE_BUTTON, 0, usages.data(), &count, data, report, reportSize) == HIDP_STATUS_SUCCESS)
+                for (ULONG i = 0; i < count; ++i) {
+                    if (usages[i] == confirm) now |= XINPUT_GAMEPAD_A;
+                    else if (usages[i] == back) now |= XINPUT_GAMEPAD_B;
+                    else if (usages[i] == start) now |= XINPUT_GAMEPAD_START;
+                }
+            for (USHORT v = 0; v < valueCount; ++v) {
+                const auto& vc = values[v];
+                if (vc.UsagePage != HID_USAGE_PAGE_GENERIC) continue;
+                USAGE usage = vc.IsRange ? vc.Range.UsageMin : vc.NotRange.Usage;
+                if (usage != HID_USAGE_GENERIC_X && usage != HID_USAGE_GENERIC_Y && usage != HID_USAGE_GENERIC_HATSWITCH) continue;
+                ULONG value = 0;
+                if (HidP_GetUsageValue(HidP_Input, vc.UsagePage, 0, usage, &value, data, report, reportSize) != HIDP_STATUS_SUCCESS) continue;
+                LONG lo = vc.LogicalMin, hi = vc.LogicalMax;
+                if (hi <= lo) { lo = 0; hi = vc.BitSize < 32 ? LONG((1UL << vc.BitSize) - 1) : LONG_MAX; }  // unsigned field read as signed
+                if (usage == HID_USAGE_GENERIC_HATSWITCH) {
+                    LONG dir = LONG(value) - lo;  // 0 up, then clockwise in eighths; outside 0..7 is centred
+                    if (dir < 0 || dir > 7 || LONG(value) > hi) continue;
+                    static const WORD hat[8] = {XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_RIGHT,
+                        XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_DOWN,
+                        XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_LEFT};
+                    now |= hat[dir];
+                } else {
+                    double t = (double(value) - lo) / double(hi - lo) * 2.0 - 1.0;  // -1 left/up .. 1 right/down
+                    if (usage == HID_USAGE_GENERIC_X) { if (t < -0.5) now |= XINPUT_GAMEPAD_DPAD_LEFT; if (t > 0.5) now |= XINPUT_GAMEPAD_DPAD_RIGHT; }
+                    else { if (t < -0.5) now |= XINPUT_GAMEPAD_DPAD_UP; if (t > 0.5) now |= XINPUT_GAMEPAD_DPAD_DOWN; }
+                }
+            }
+            pad->buttons = now;
+        }
+    }
+    void forgetRawPad(HANDLE device) {
+        hidPads.erase(std::remove_if(hidPads.begin(), hidPads.end(), [device](const auto& p) { return p.first == device; }), hidPads.end());
+    }
+
+    // Any pad works the menus like the keyboard: d-pad or left stick moves, A (Cross) confirms,
+    // B (Circle) goes back, Start (Options) builds. Only presses count (edges), so a held button
+    // does not repeat.
     WORD padHeld = 0;
     void pollGamepad() {
         XINPUT_STATE state{};
         WORD now = 0;
+        for (const auto& p : hidPads) now |= p.second.buttons;
         for (DWORD pad = 0; pad < XUSER_MAX_COUNT; ++pad) {
             if (XInputGetState(pad, &state) != ERROR_SUCCESS) continue;
-            now = state.Gamepad.wButtons;
+            now |= state.Gamepad.wButtons;
             const SHORT dead = 16000;  // the stick counts as the d-pad past about half way
             if (state.Gamepad.sThumbLY > dead) now |= XINPUT_GAMEPAD_DPAD_UP;
             if (state.Gamepad.sThumbLY < -dead) now |= XINPUT_GAMEPAD_DPAD_DOWN;
@@ -280,14 +377,15 @@ public:
 private:
     enum Screen { Main, Progress } screen = Main;
     enum GameCheck { GameOk, GameNoExe, GameWrong } gameCheck = GameNoExe;
-    double diskFree = 0, diskNeeded = 0;  // GB on the work folder's drive
+    double diskFree = 0, diskNeeded = 0;  // GB on the work folder's drive; needed -1: game data too large
     // The checks the build's first step makes, shown on the main screen as soon as a folder changes.
     void recheck() {
         std::error_code e;
         gameCheck = gameDir.empty() || !fs::exists(gameDir + L"\\speed.exe", e) ? GameNoExe
                   : Engine::gameExeSupported(gameDir) ? GameOk : GameWrong;
         diskFree = Engine::diskFreeGb(workDir);
-        diskNeeded = Engine::diskNeededGb(workDir);
+        diskNeeded = Engine::diskNeededGb(workDir, gameDir, bundle);
+        languages = gameLanguages(gameDir);
     }
 
     // Time on the progress screen: elapsed, and what is left from each step's measured length
@@ -345,7 +443,10 @@ private:
     }
     std::wstring gameDir, workDir, icon;  // icon: the player's PNG, empty for the port's own
     std::wstring losslessDll;             // the player's Lossless.dll for the frame generator, empty for none
-    bool reported = false;
+    std::wstring gameLanguage;            // the game's language baked into the APK, empty: the phone's
+    std::vector<GameLanguage> languages;  // the game folder's languages (read in recheck)
+    bool bundle = false, diagnostics = false, reported = false;
+    bool bundleBuilt = false;  // the running or last build carries the game data (no copying to the phone)
     int row = 0;     // selected row (main screen)
     int button = -1; // hovered button below the panel (0, 1), 2 the Steam logo
     Dialog dialog;
@@ -652,13 +753,35 @@ private:
         // Free space on the work folder's drive, in red when the build would not fit.
         std::wstring work = workDir + L"  (" + std::to_wstring((long long)diskFree) + L" GB)";
         // The README picture (--render <png> readme): nothing of this computer, a first start's state.
-        if (cleanPicture) return {{T(S::RowGame), T(S::Choose)}, {T(S::RowWork), T(S::Choose)}, {T(S::RowKey), T(S::KeyNew)},
-                                  {T(S::RowIcon), T(S::IconDefault)}, {T(S::RowLossless), T(S::Choose)}};
+        if (cleanPicture) return {{T(S::RowGame), T(S::Choose)}, {T(S::RowWork), T(S::Choose)}, {T(S::RowData), T(S::No)},
+                                  {T(S::RowKey), T(S::KeyNew)}, {T(S::RowIcon), T(S::IconDefault)}, {T(S::RowDiagnostics), T(S::No)},
+                                  {T(S::RowLossless), T(S::Choose)}, {T(S::RowLanguage), T(S::LanguagePhone)}};
+        // The rows in the order of enum Row.
         return {{T(S::RowGame), game, !gameDir.empty() && gameCheck != GameOk},
-                {T(S::RowWork), work, diskFree < diskNeeded},
+                {T(S::RowWork), work, diskNeeded < 0 || diskFree < diskNeeded},
+                {T(S::RowData), T(bundle ? S::Yes : S::No)},
                 {T(S::RowKey), T(keySaved() ? S::KeySaved : S::KeyNew)},
                 {T(S::RowIcon), icon.empty() ? T(S::IconDefault) : fs::path(icon).filename().wstring()},
-                {T(S::RowLossless), losslessDll.empty() ? T(S::Choose) : losslessDll, !losslessDll.empty() && !fs::exists(losslessDll)}};
+                {T(S::RowDiagnostics), T(diagnostics ? S::Yes : S::No)},
+                {T(S::RowLossless), losslessDll.empty() ? T(S::Choose) : losslessDll, !losslessDll.empty() && !fs::exists(losslessDll)},
+                {T(S::RowLanguage), languageLabel(), !gameLanguage.empty() && languageIndex() < 0}};
+    }
+    int languageIndex() const {
+        for (int i = 0; i < (int)languages.size(); ++i) if (languages[i].name == gameLanguage) return i;
+        return -1;
+    }
+    std::wstring languageLabel() const {
+        if (gameLanguage.empty()) return T(S::LanguagePhone);
+        int i = languageIndex();
+        return i >= 0 ? languages[i].label : gameLanguage;
+    }
+    // The game's language row steps through the phone's language and the game folder's languages.
+    void stepLanguage(int direction) {
+        int n = (int)languages.size() + 1, at = languageIndex() + 1;  // 0: the phone's language
+        at = (at + n + direction) % n;
+        gameLanguage = at == 0 ? std::wstring() : languages[at - 1].name;
+        writeSetting(L"language", gameLanguage);
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     // One row: the label ending on the menu's label column (pulsing orange when selected), the value
@@ -804,24 +927,35 @@ private:
     }
 
     // ---- Actions --------------------------------------------------------------------------------
+    enum Row { RowGame, RowWork, RowData, RowKey, RowIcon, RowDiagnostics, RowLossless, RowLanguage };
+    // The Yes/No rows (game data in the APK, the diagnostic build) and the game's language: Enter and the
+    // arrows change them in place.
+    bool togglesInPlace(int i) const { return i == RowData || i == RowDiagnostics || i == RowLanguage; }
+    void toggle(int i, int direction) {
+        if (i == RowLanguage) stepLanguage(direction);
+        else if (i == RowData) { bundle = !bundle; writeSetting(L"bundle", bundle ? L"1" : L"0"); recheck(); }
+        else if (i == RowDiagnostics) { diagnostics = !diagnostics; writeSetting(L"diagnostics", diagnostics ? L"1" : L"0"); }
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     void activateRow(int i) {
-        if (i == 0) { auto path = pickFolder(hwnd, gameDir); if (!path.empty()) { gameDir = path; writeSetting(L"game", gameDir); recheck(); } }
-        else if (i == 1) { auto path = pickFolder(hwnd, workDir); if (!path.empty()) { workDir = path; writeSetting(L"work", workDir); recheck(); } }
-        else if (i == 2) {
+        if (togglesInPlace(i)) { toggle(i, 1); return; }
+        if (i == RowGame) { auto path = pickFolder(hwnd, gameDir); if (!path.empty()) { gameDir = path; writeSetting(L"game", gameDir); recheck(); } }
+        else if (i == RowWork) { auto path = pickFolder(hwnd, workDir); if (!path.empty()) { workDir = path; writeSetting(L"work", workDir); recheck(); } }
+        else if (i == RowKey) {
             auto open = [] { std::error_code e; fs::create_directories(keyFolder(), e); openPath(keyFolder()); };
             if (!keySaved()) open();  // nothing to back up before the first build
             else openDialog(T(S::AskKey), {T(S::ButtonBackup), T(S::ButtonOpenFolder)}, 0, [this, open](int b) {
                 if (b == 0) backupKey(); else open();
             });
         }
-        else if (i == 3) {
+        else if (i == RowIcon) {
             openDialog(T(S::AskIcon), {T(S::ButtonFromFile), T(S::ButtonDefaultIcon)}, icon.empty() ? 0 : 1, [this](int b) {
                 if (b == 0) { auto path = pickPng(hwnd); if (!path.empty()) icon = path; }
                 else icon.clear();
                 writeSetting(L"icon", icon);
             });
         }
-        else if (i == 4) {
+        else if (i == RowLossless) {
             // Like the folder rows: straight to the file picker; once chosen, change it or remove it.
             auto pick = [this] { auto path = pickLosslessDll(hwnd, losslessDll); if (!path.empty()) { losslessDll = path; writeSetting(L"lossless", losslessDll); } };
             if (losslessDll.empty()) pick();
@@ -852,8 +986,9 @@ private:
         std::error_code e;
         if (gameDir.empty() || !fs::exists(gameDir + L"\\speed.exe", e)) { openDialog(T(S::NeedGame), {T(S::ButtonOk)}, 0, nullptr); return; }
         auto go = [this](bool accepted) {
-            BuildOptions options{gameDir, workDir, accepted, sourceRepo, sourceRef, icon, losslessDll, u2Repo};
-            screen = Progress; reported = false; button = -1;
+            BuildOptions options{gameDir, workDir, accepted, sourceRepo, sourceRef, icon, losslessDll, u2Repo,
+                                 bundle, diagnostics, languageIndex() >= 0 ? gameLanguage : std::wstring()};
+            screen = Progress; reported = false; button = -1; bundleBuilt = bundle;
             buildStart = stepStart = GetTickCount64(); buildEnd = 0; lastStep = -1;
             engine.start(options);
         };
@@ -874,7 +1009,8 @@ private:
                                           if (b == 0) startBuild();
                                           else if (b == 1) openPath(s.logPath);
                                       });
-        else openDialog(T(S::Done) + L"^" + T(S::DoneCopyData), {T(S::ButtonShowApk), T(S::ButtonCleanup), T(S::ButtonOk)}, 0, [this, s](int b) {
+        else openDialog(T(S::Done) + (bundleBuilt ? std::wstring() : L"^" + T(S::DoneCopyData)) +
+                            (s.diagnostics ? L"^" + T(S::DoneLog) : std::wstring()), {T(S::ButtonShowApk), T(S::ButtonCleanup), T(S::ButtonOk)}, 0, [this, s](int b) {
                             if (b == 0) showInExplorer(s.apkPath);
                             else if (b == 1) askCleanup();
                         });
@@ -1104,6 +1240,7 @@ public:
         int n = (int)mainRows().size();
         if (vk == VK_UP) row = (row + n - 1) % n;
         else if (vk == VK_DOWN) row = (row + 1) % n;
+        else if ((vk == VK_LEFT || vk == VK_RIGHT) && togglesInPlace(row)) toggle(row, vk == VK_LEFT ? -1 : 1);
         else if (vk == VK_RETURN) activateRow(row);
         else if (vk == L'B' || vk == VK_F5) startBuild();
         button = -1;
@@ -1122,6 +1259,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_KEYDOWN: app->doKey(wParam); return 0;
         case WM_MOUSEWHEEL: app->wheel(GET_WHEEL_DELTA_WPARAM(wParam)); return 0;
         case WM_TIMER: app->tick(); return 0;
+        case WM_INPUT: app->rawInput(HRAWINPUT(lParam)); break;  // DefWindowProc still frees the input
+        case WM_INPUT_DEVICE_CHANGE: if (wParam == GIDC_REMOVAL) app->forgetRawPad(HANDLE(lParam)); return 0;
         case WM_CLOSE: app->askExit(); return 0;
         case WM_NCHITTEST: {
             POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}; ScreenToClient(hwnd, &p);
@@ -1161,7 +1300,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         Engine engine;
         BuildOptions options{argument(argc, argv, L"--game"), argument(argc, argv, L"--work"), flag(argc, argv, L"--accept-sdk-license"),
                              repo.empty() ? BUILDER_SOURCE_REPO : repo, ref.empty() ? BUILDER_SOURCE_REF : ref,
-                             argument(argc, argv, L"--icon"), argument(argc, argv, L"--lossless"), u2};
+                             argument(argc, argv, L"--icon"), argument(argc, argv, L"--lossless"), u2,
+                             flag(argc, argv, L"--bundle-data"), flag(argc, argv, L"--diagnostics"), argument(argc, argv, L"--language")};
         engine.start(options);
         EngineSnapshot s;
         do { Sleep(500); s = engine.snapshot(); } while (!s.finished);
@@ -1191,6 +1331,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     app->hwnd = CreateWindowExW(0, wc.lpszClassName, L"NFSMW Android Builder", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
                                 area.left + (aw - w) / 2, area.top + (ah - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
     ShowWindow(app->hwnd, show);
+    app->registerRawPads();
     SetTimer(app->hwnd, 1, 33, nullptr);  // about 30 repaints a second: the pulse, the bars, floating paths
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
