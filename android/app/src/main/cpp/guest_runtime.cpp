@@ -1,6 +1,8 @@
 #include "game_log.h"
 #include "host_performance.h"
 #include "gpu_turbo.h"
+#include "thread_sched_stats.h"
+#include <sched.h>
 #include <initializer_list>
 #include <set>
 #include <condition_variable>
@@ -451,7 +453,30 @@ void d3dDispatch(){
              auto us=std::chrono::duration_cast<std::chrono::microseconds>(at-lastPresent).count();
              uint32_t slot=frameIntervalNext.fetch_add(1,std::memory_order_relaxed);
              frameIntervals[slot%frameIntervals.size()].store(uint32_t(std::min<long long>(us,0xffffffffll)),std::memory_order_relaxed);
-             gpuTurbo.frame(us,frameLimit.load(std::memory_order_relaxed));}
+             gpuTurbo.frame(us,frameLimit.load(std::memory_order_relaxed));
+#ifdef NFS_DIAGNOSTICS   // the "Frame spike" lines: diagnostic builds only
+             // A frame more than 1.8 periods after the one before missed the display: log the GPU clock, the
+             // render thread's core clock and which threads ran or waited for a core since the last frame.
+             static ThreadSchedStats schedStats;schedStats.sample();
+             unsigned limit=frameLimit.load(std::memory_order_relaxed);
+             long long periodUs=1000000/(limit?limit:60);
+             static auto lastSpikeLog=at;static unsigned spikesHeld=0;
+             if(us>periodUs*9/5){
+                 if(at-lastSpikeLog>=std::chrono::milliseconds(200)){
+                     auto readSys=[](const char* path){char text[32]={};int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1L;
+                         ssize_t n=::read(fd,text,sizeof text-1);close(fd);return n>0?std::strtol(text,nullptr,10):-1L;};
+                     long clock=readSys("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"),busy=readSys("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+                     int cpu=sched_getcpu();char path[80];std::snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",cpu);
+                     long khz=cpu>=0?readSys(path):-1;
+                     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Frame spike: %.1f ms after the last (period %.1f); GPU %ld MHz %ld%%; render on CPU %d at %ld MHz%s",
+                         us/1e3,periodUs/1e3,clock>0?clock/1000000:-1,busy,cpu,khz>0?khz/1000:-1,spikesHeld?" (more spikes since the last line)":"");
+                     // Per thread "CPU/waiting for a core" in ms over this frame, busiest first.
+                     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Frame spike threads: %s",schedStats.busiest(12).c_str());
+                     lastSpikeLog=at;spikesHeld=0;
+                 }else ++spikesHeld;
+             }
+#endif
+             }
          lastPresent=at;}
         static FramePacer pacer;
         auto now=std::chrono::steady_clock::now();

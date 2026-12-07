@@ -247,6 +247,7 @@ public final class LauncherActivity extends Activity {
         for (GameOptions.Option option : GameOptions.ALL)
             optionsList.addView(optionRow(tr(option.title), tr(option.label(GameOptions.get(this, option.key))), () -> chooseOption(option)));
         optionsList.addView(optionRow(tr("Servidor online"), GameOptions.onlineServer(this), this::chooseOnlineServer));
+        optionsList.addView(optionRow(tr("Restablecer caché gráfica"), tr("Regenerar shaders"), () -> GraphicsCache.prompt(this)));
     }
 
     // ---- Options ---------------------------------------------------------------------------------------

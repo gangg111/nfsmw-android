@@ -113,6 +113,11 @@ final class Lang {
         add("Copiando los archivos del juego…", "Copying the game files…", "Copiando os arquivos do jogo…");
         add("Copiando los archivos del juego: %d%%", "Copying the game files: %d%%", "Copiando os arquivos do jogo: %d%%");
         add("No se pudieron copiar los archivos del juego: %s", "Copying the game files failed: %s", "Não foi possível copiar os arquivos do jogo: %s");
+        add("Regenerar shaders", "Rebuild shaders", "Regenerar shaders");
+        add("La caché gráfica se ha borrado. El próximo arranque creará una nueva.", "The graphics cache is deleted. The next start makes a new one.", "O cache gráfico foi apagado. A próxima inicialização criará um novo.");
+        add("Restablecer caché gráfica", "Reset graphics cache", "Redefinir cache gráfico");
+        add("El juego se cerrará. Los shaders se volverán a compilar al jugar; las partidas y los ajustes se conservan.", "The game will close. The shaders are compiled again while you play; saves and settings stay.", "O jogo será fechado. Os shaders serão compilados de novo enquanto você joga; saves e ajustes são mantidos.");
+        add("No se pudo borrar la caché gráfica.", "The graphics cache could not be deleted.", "Não foi possível apagar o cache gráfico.");
         add("Driver Vulkan", "Vulkan driver", "Driver Vulkan");
         add("Del sistema", "System", "Do sistema");
         add("Probar driver", "Test driver", "Testar driver");
@@ -353,6 +358,11 @@ final class Lang {
         pl("Copiando los archivos del juego…", "Kopiowanie plików gry…");
         pl("Copiando los archivos del juego: %d%%", "Kopiowanie plików gry: %d%%");
         pl("No se pudieron copiar los archivos del juego: %s", "Nie udało się skopiować plików gry: %s");
+        pl("Regenerar shaders", "Skompiluj shadery od nowa");
+        pl("La caché gráfica se ha borrado. El próximo arranque creará una nueva.", "Pamięć grafiki została usunięta. Następne uruchomienie utworzy nową.");
+        pl("Restablecer caché gráfica", "Wyczyść pamięć grafiki");
+        pl("El juego se cerrará. Los shaders se volverán a compilar al jugar; las partidas y los ajustes se conservan.", "Gra się zamknie. Shadery skompilują się od nowa podczas gry; zapisy i ustawienia zostaną.");
+        pl("No se pudo borrar la caché gráfica.", "Nie udało się usunąć pamięci grafiki.");
         pl("Driver Vulkan", "Sterownik Vulkan");
         pl("Del sistema", "Systemowy");
         pl("Probar driver", "Testuj sterownik");
