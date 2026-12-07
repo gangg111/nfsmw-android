@@ -27,6 +27,27 @@ android {
         sourceSets { main { assets.srcDirs += losslessDir } }
     }
     externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.30.5' } }
+    // Release builds skip lint: it fetches its own tool jars and checks only the Java launcher.
+    lint { checkReleaseBuilds false }
     // adrenotools opens its namespace hook libraries by path from nativeLibraryDir.
     packaging { jniLibs { useLegacyPackaging true } }
+    // Builder (builder/): -PnfsSigning=<file.properties> with storeFile, storePassword, keyAlias
+    // and keyPassword signs the release APK with the player's own key, kept in their Documents,
+    // so every later build installs as an update. Passwords stay in that file, off the command line.
+    if (project.hasProperty('nfsSigning')) {
+        def signing = new Properties()
+        file(project.property('nfsSigning')).withInputStream { signing.load(it) }
+        signingConfigs {
+            player {
+                storeFile file(signing.getProperty('storeFile'))
+                storePassword signing.getProperty('storePassword')
+                keyAlias signing.getProperty('keyAlias')
+                keyPassword signing.getProperty('keyPassword')
+                enableV1Signing false
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+        buildTypes { release { signingConfig signingConfigs.player; minifyEnabled false } }
+    }
 }

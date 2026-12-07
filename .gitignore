@@ -1,5 +1,6 @@
 /work/
 /build*/
+!/builder/
 /logs/
 /src/recomp/gen/
 /src/recomp/gen_*/
@@ -15,3 +16,4 @@ __pycache__/
 *.lib
 *.log
 widescreenfix/
+/builder/build*/

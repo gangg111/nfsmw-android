@@ -25,7 +25,7 @@ Step "lift" @("scripts/run_lift.py", "lift", "work/speed.analysis.exe", "work/ca
 # d3dx9_26.dll at its guest base
 Step "d3dx prepare" @("scripts/prepare_module.py", "C:\Windows\SysWOW64\d3dx9_26.dll", "0x00b00000", "work/d3dx/d3dx-relocated.dll", "work/d3dx/seeds.json")
 Step "d3dx catalog" @("scripts/run_lift.py", "catalog", "work/d3dx/d3dx-relocated.dll", "work/d3dx/seeds.json", "work/d3dx/catalog.json", "--seeds-only")
-Step "d3dx lift" @("scripts/run_lift.py", "lift", "work/d3dx/d3dx-relocated.dll", "work/d3dx/catalog.json", "src/recomp/gen_d3dx", "--prefix", "d3dx_", "--exclude", "work/d3dx/exclude.json")
+Step "d3dx lift" @("scripts/run_lift.py", "lift", "work/d3dx/d3dx-relocated.dll", "work/d3dx/catalog.json", "src/recomp/gen_d3dx", "--prefix", "d3dx_", "--exclude", "config/d3dx_exclude.json")
 
 # sound-bank routines
 Step "abk module" @("scripts/abk_module.py", $game, "work/abk/analysis.dll", "work/abk/seeds.json", "src/recomp/gen_abk/abk_blocks.c")
@@ -37,4 +37,4 @@ Step "server" @("scripts/prepare_server.py", "$game\server.dll")
 Write-Host "=== ALL DONE"
 
 # d3dx9_26: entries that decode data (ASCII text, padding) are excluded, list made by checking each
-# function whose gotos have no label (see work/d3dx/exclude.json)
+# function whose gotos have no label (config/d3dx_exclude.json)
