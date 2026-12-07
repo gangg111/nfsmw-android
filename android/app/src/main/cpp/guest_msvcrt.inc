@@ -252,9 +252,17 @@ uint32_t mapVirtualKey(uint32_t code,uint32_t type){
 }
 void u32MapVirtualKeyA(){ret(mapVirtualKey(arg(0),arg(1)),2);}
 void u32MapVirtualKeyExA(){ret(mapVirtualKey(arg(0),arg(1)),3);}
+// ToUnicode(vk, scan, state, buffer, size, flags): the controls menu's key names. Letters and digits give
+// their character (upper case, as the menu prints them), space a space; keys without a character give 0,
+// as on Windows, and the game names them itself.
+void u32ToUnicode(){
+    uint32_t vk=arg(0),buffer=arg(3),size=arg(4);
+    uint16_t text[2]={uint16_t((vk>='A'&&vk<='Z')||(vk>='0'&&vk<='9')||vk==0x20?vk:0),0};
+    if(!text[0]||!buffer||!size){ret(0,6);return;}
+    std::memcpy(ptr(buffer,size>1?4:2),text,size>1?4:2);ret(1,6);}
 const std::map<std::string,recomp_func_t> windowModuleFunctions={
     {"IsIconic",u32IsIconic},{"GetKeyState",u32GetKeyState},{"GetKeyboardLayout",u32GetKeyboardLayout},{"SendInput",u32SendInput},
-    {"MapVirtualKeyA",u32MapVirtualKeyA},{"MapVirtualKeyExA",u32MapVirtualKeyExA},
+    {"MapVirtualKeyA",u32MapVirtualKeyA},{"MapVirtualKeyExA",u32MapVirtualKeyExA},{"ToUnicode",u32ToUnicode},
 };
 void k32UnhandledExceptionFilter(){ret(0,1);}  // EXCEPTION_CONTINUE_SEARCH
 void k32TerminateProcess(){throw GuestStop("TerminateProcess("+std::to_string(int32_t(arg(1)))+") from "+hex(g_cur_func));}

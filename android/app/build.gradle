@@ -15,6 +15,17 @@ android {
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static',
             "-DNFS_HOST_DIVERGENCE=${project.findProperty('nfsHostDivergence') ?: 'OFF'}" } }
     }
+    // Owner's private build only: -PnfsLosslessDll=<path to Lossless.dll> carries the player's own Lossless
+    // Scaling library in the APK (assets/lossless/Lossless.dll) for the frame generator. Never for an APK
+    // given to anyone: the library is a paid program.
+    if (project.hasProperty('nfsLosslessDll')) {
+        def losslessDir = new File(buildDir, 'lossless-asset')
+        def target = new File(losslessDir, 'lossless')
+        target.mkdirs()
+        java.nio.file.Files.copy(file(project.property('nfsLosslessDll')).toPath(), new File(target, 'Lossless.dll').toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        sourceSets { main { assets.srcDirs += losslessDir } }
+    }
     externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.30.5' } }
     // adrenotools opens its namespace hook libraries by path from nativeLibraryDir.
     packaging { jniLibs { useLegacyPackaging true } }

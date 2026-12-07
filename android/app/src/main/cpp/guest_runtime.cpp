@@ -1,5 +1,6 @@
 #include "game_log.h"
 #include "host_performance.h"
+#include "gpu_turbo.h"
 #include <initializer_list>
 #include <set>
 #include <condition_variable>
@@ -68,6 +69,11 @@ namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
 std::atomic<unsigned> frameLimit{0};
+GpuTurbo gpuTurbo;   // automatic Adreno turbo from the frame intervals (gpu_turbo.h)
+std::atomic<uint32_t> presentedFrames{0};  // frames the game presented, for the on-screen telemetry
+// The last 256 intervals between presented frames in microseconds, for the telemetry's frame-time graph
+std::atomic<uint32_t> frameIntervalNext{0};
+std::array<std::atomic<uint32_t>,256> frameIntervals{};
 std::string hex(uint32_t va) {
     std::ostringstream out; out << "0x" << std::hex << std::setw(8) << std::setfill('0') << va;
     return out.str();
@@ -439,6 +445,14 @@ void d3dDispatch(){
         if(token==0x7e002110u){bridgeTime+=spent;presentTime+=spent;}else if(sampled)bridgeTime+=spent*64;}
     if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
+        presentedFrames.fetch_add(1,std::memory_order_relaxed);
+        {static std::chrono::steady_clock::time_point lastPresent;auto at=std::chrono::steady_clock::now();
+         if(lastPresent.time_since_epoch().count()){
+             auto us=std::chrono::duration_cast<std::chrono::microseconds>(at-lastPresent).count();
+             uint32_t slot=frameIntervalNext.fetch_add(1,std::memory_order_relaxed);
+             frameIntervals[slot%frameIntervals.size()].store(uint32_t(std::min<long long>(us,0xffffffffll)),std::memory_order_relaxed);
+             gpuTurbo.frame(us,frameLimit.load(std::memory_order_relaxed));}
+         lastPresent=at;}
         static FramePacer pacer;
         auto now=std::chrono::steady_clock::now();
         // Work since the frame began, without the pacer's wait, for the system's frame hints.
@@ -864,7 +878,7 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     checkGuestProgress();
     if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000&&!(va%16)){soundToken=va;return soundDispatch;}
-    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
+    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x6000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-5: DirectInput, keyboard, mouse, gamepad
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
     if(va>=0x7d801000u&&va<0x7d803000u&&!(va%16)){d3dToken=va;return d3dDispatch;}   // native D3DX effects
@@ -961,17 +975,28 @@ std::string connectGuestRuntime(const char* executable) {
     }
 }
 void requestGuestRuntimeStop() {stopRequested=true;}
+unsigned guestPresentedFrames(){return presentedFrames.load(std::memory_order_relaxed);}
+unsigned guestFrameIntervals(uint32_t* out,unsigned capacity){
+    uint32_t next=frameIntervalNext.load(std::memory_order_relaxed);
+    unsigned count=std::min<unsigned>({capacity,unsigned(frameIntervals.size()),next});
+    for(unsigned i=0;i<count;++i)out[i]=frameIntervals[(next-count+i)%frameIntervals.size()].load(std::memory_order_relaxed);
+    return count;
+}
+void setGuestGpuTurbo(bool automatic){gpuTurbo.enabled=automatic;}
 void setGuestPaused(bool paused) {
     // The AAudio stream keeps pulling from looping voices while the guest is
     // paused: in the background the last mixed sound repeated until the app
     // closed. Pause the output with the guest and restart it on resume.
     bool previous=guestPaused.exchange(paused);
+    if(paused)gpuTurbo.release();   // the KGSL property is device-wide and outlives the app
     if(previous!=paused&&soundStream){
         aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
         if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
     }
 }
 bool guestDrivingControls() {return inputDrivingMode.load();}
+bool guestPostRaceMenu() {return inputPostRaceMenu.load();}
+bool guestRaceIntro() {return inputRaceIntro.load();}
 // The window procedure (0x6DB6C0) hands WM_CHAR to 0x5A95F0, which types into the frontend text field
 // object 0x91D4B0 (0x5A3790) only while its byte +0x410 (0x91D8C0) and dword +0x414 (0x91D8C4) are set.
 bool guestQuitRequested(){return guestQuit.load();}
@@ -995,6 +1020,57 @@ void setGuestPadConnected(bool connected){
     inputPadConnected=connected;if(!connected)inputPad=InputPad{};
 }
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
+void guestRumble(float& strong,float& weak){ffRumbleLevels(strong,weak);}
+// The player car for the pad effects. Addresses from muki01's NFS_Most_Wanted_Telemetry_Dashboard (MIT, for
+// speed.exe 1.3, the build this port runs): the speedometer's speed in mph as a float at 0x914654, and the
+// engine RPM and the gear behind pointer chains from 0x90D670 (gear 0 reverse, 1 neutral, 2.. first, as in
+// NFSU2). The chains run through heap objects, so every link is checked before it is followed; a broken one
+// reads as "no car". Throttle is the gas key the game gets (pad and touch both press it); slip and surface
+// are not located yet. Only while driving (GameFlow state 6).
+namespace car_state {
+bool chain(uint32_t base,std::initializer_list<uint32_t> offsets,uint32_t& at){
+    if(!memory->readable(base,4))return false;
+    uint32_t a=read32(base);const uint32_t* o=offsets.begin();
+    for(size_t i=0;i+1<offsets.size();++i){if(!a||!memory->readable(a+o[i],4))return false;a=read32(a+o[i]);}
+    at=a+o[offsets.size()-1];return a&&memory->readable(at,4);
+}
+float floatAt(uint32_t va){uint32_t w=read32(va);float f;std::memcpy(&f,&w,4);return std::isfinite(f)?f:0.f;}
+}
+void guestCarState(float out[6]){
+    for(int i=0;i<6;++i)out[i]=0;out[1]=-1;
+    if(!memory||!inputDrivingMode.load()||!memory->readable(0x925E90u,4)||read32(0x925E90u)!=6)return;
+    out[0]=std::fabs(car_state::floatAt(0x914654u))*0.44704f;   // mph to m/s
+    uint32_t at;
+    if(car_state::chain(0x90D670u,{0x68,0x4,0x8,0x10,0x84},at)){uint32_t g=read32(at);if(g<=8)out[1]=float(g);}
+    if(car_state::chain(0x90D670u,{0x4,0x4,0x6C,0x12C},at)){float r=std::fabs(car_state::floatAt(at));if(r<20000.f)out[2]=r;}
+    {std::lock_guard<std::mutex> lock(inputMutex);out[3]=inputKeys[0xc8]?1.f:0.f;}
+    static unsigned logged=0;unsigned frame=guestPresentedFrames();
+    if(frame-logged>=120){logged=frame;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Car state: %.1f km/h gear %d rpm %.0f gas %.0f",out[0]*3.6f,int(out[1]),out[2],out[3]);}
+}
+// The race HUD type the game last set up (hook 0x6E99C0): 2, 5 and 6 are the drag HUDs.
+std::atomic<uint32_t> raceHudType{0};
+extern "C" void nfs_race_hud(uint32_t type){
+    if(raceHudType.exchange(type)!=type)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Race HUD type %u",type);
+}
+// Whether the gear shifter matters: the player's transmission, a byte at +0x91 of the profile behind
+// [0x91CF90]+0x10 (the race options write it: TRANSMISSION_AUTO 0, TRANSMISSION_MANUAL 1, at 0x7AE6E1 and
+// 0x7AE751), and drags shift by hand whatever it says. 1 manual or drag, 0 automatic, -1 not readable.
+int guestManualGears(){
+    if(!memory||!guestImageLoaded.load())return -1;
+    uint32_t type=raceHudType.load();
+    if(inputDrivingMode.load()&&(type==2||type==5||type==6))return 1;
+    if(!memory->readable(0x0091CF90u,4))return -1;
+    uint32_t db=read32(0x0091CF90u);
+    if(!db||!memory->readable(db+0x10u,4))return -1;
+    uint32_t profile=read32(db+0x10u);
+    if(!profile||!memory->readable(profile+0x90u,4))return -1;
+    int manual=(read32(profile+0x90u)>>8&0xffu)==1;
+    static int last=-2;if(manual!=last){last=manual;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Transmission %s",manual?"manual":"automatic");}
+    return manual;
+}
+bool guestSmsEnvelopeShown(){return false;}
+std::string guestGameRoot(){return {};}
 void setGuestDisplaySize(unsigned width,unsigned height){displayWidth=width;displayHeight=height;}
 // Window size from the activity's content rect (unaffected by the buffer size DXVK sets).
 // A different shape while the game runs (foldable opened or closed) makes it re-apply its mode.
@@ -1028,6 +1104,51 @@ void setGuestFrameLimit(unsigned framesPerSecond){
     // The game paces itself to 1/60 s; let it run at the cap (uncapped: the 120 Hz display).
     nfs_widescreen_set_frame_rate(frameLimit.load()?frameLimit.load():120);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Android frame limit %u FPS (0 means uncapped)",frameLimit.load());
+}
+// The movie player's update (0x542C50) runs every frame while its state is 5 (playing); the hook
+// at 0x542C6E, after its decoder step (0x525F70), reports each such frame. A movie that ends on
+// its own gets state 0 there, so a skip writes the same 0 and the game closes the movie itself.
+static std::atomic<int64_t> movieSeenAt{0},movieSkipAt{0};
+static std::atomic<bool> movieSkipPending{false};
+static int64_t movieClockMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+bool requestGuestMovieSkip(){
+    int64_t now=movieClockMs();
+    if(now-movieSeenAt.load()>250)return false;   // no movie frame lately: the press belongs to the game
+    movieSkipAt=now;
+    if(!movieSkipPending.exchange(true))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Movie skip requested");
+    return true;
+}
+// A request left over from a movie that ended on its own does not skip the next one.
+extern "C" int nfs_movie_skip_take(void){
+    int64_t now=movieClockMs();movieSeenAt=now;
+    if(!movieSkipPending.exchange(false)||now-movieSkipAt.load()>500)return 0;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Movie skipped");
+    return 1;
+}
+// A click in the menus (hook 0x5B0A69, widescreen.c). The game scrolls on a click on a scroll arrow
+// without the sound its pad and keys play, so a tap on one presses the arrow key instead (DIK_LEFT 0xCB,
+// DIK_RIGHT 0xCD, released 80 ms later) and the click is dropped (returns 1). Arrows by the hash of
+// their front-end object; every click is logged to learn them.
+extern "C" int nfs_fe_click(uint32_t message,uint32_t object,uint32_t package){
+    // Hashes: the game's upper-case x33 name hash (0x5AF1C0); the main menu's two from taps (no name).
+    static const std::vector<std::pair<uint32_t,unsigned>> arrows={
+        {0x3df39a82u,0xcb},{0xfcd5b255u,0xcd},     // main menu carousel: left, right
+        {0xd1cda594u,0xcb},{0x9345e4a7u,0xcd},     // LEFT_ARROW, RIGHT_ARROW (option screens)
+        {0xcabc558fu,0xcb},{0x308ebb42u,0xcd},     // MOUSE ARROW LEFT1, RIGHT1 (controller options)
+        {0xcabc5590u,0xcb},{0x308ebb43u,0xcd},     // MOUSE ARROW LEFT2, RIGHT2
+        {0x444969fdu,0xc8},{0x444969feu,0xd0}};    // SCROLLBAR_ARROW_1, _2: up, down
+    unsigned scan=0;for(auto [hash,key]:arrows)if(hash==object)scan=key;
+    bool click=message==0x7eabca56u;
+    if(click||scan)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Menu mouse %08x on %08x (package %08x)%s",message,object,package,scan?(click?" -> arrow key":" dropped"):"");
+    if(!scan)return 0;
+    if(!click)return 1;
+    // Something else may hold the key (it then reads as no change): release it first, so the game
+    // gets a fresh press.
+    bool held;{std::lock_guard<std::mutex> lock(inputMutex);held=inputKeys[scan]!=0;}
+    if(held){NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Menu arrow key %02x was already held",scan);setGuestKey(scan,false);}
+    setGuestKey(scan,true);
+    std::thread([scan]{std::this_thread::sleep_for(std::chrono::milliseconds(80));setGuestKey(scan,false);}).detach();
+    return 1;
 }
 void setGuestKey(unsigned scan,bool down){if(scan>=256)return;std::lock_guard<std::mutex> lock(inputMutex);if(bool(inputKeys[scan])==down)return;inputKeys[scan]=down?0x80:0;recordInputKey(scan,down);enqueueGuestKey(scan,down);}
 void clearGuestInput(){std::lock_guard<std::mutex> lock(inputMutex);for(unsigned scan=0;scan<256;++scan)if(inputKeys[scan]){recordInputKey(scan,false);enqueueGuestKey(scan,false);}inputKeys.fill(0);inputMouseButtons.fill(0);inputMouseX=inputMouseY=inputMouseZ=0;touchButtons.clear();touchMoved=false;}

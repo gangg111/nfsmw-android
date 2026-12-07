@@ -9,6 +9,8 @@ void setD3D9HostWindow(ANativeWindow* window);
 void setD3D9RenderSize(unsigned width,unsigned height);
 // Launcher compatibility options; call before the game creates its device.
 void setD3D9Compatibility(bool cpuTextures,unsigned backBuffers);
+// Menu bar key icons: 0 no pad (blank), 1 Xbox, 2 PlayStation (d3d9_pad_icons.inc).
+void setD3D9PadIconStyle(int style);
 bool d3d9RequestsSurface();
 // The window changed shape (foldable opened/closed): the game sees a lost device and
 // applies its resolution option again (0x6DB0D0), now sized for the new window.

@@ -127,7 +127,7 @@ target_compile_options(nfsmw_diagnostics PRIVATE -O2 -Wall -Wextra -Werror -Wno-
 # d3dx_bridge.inc in place of the translated d3dx9_26 effects.
 set(DXVK_NATIVE_INCLUDE_DIR "${DXVK_SOURCE}/include/native")
 include("${CMAKE_CURRENT_SOURCE_DIR}/d3dx_native/d3dx_native.cmake")
-add_library(nfsmw_android SHARED main.cpp guest_runtime.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" "${NFS_ROOT}/src/runtime/abk_code.c" $<TARGET_OBJECTS:nfs_guest>)
+add_library(nfsmw_android SHARED main.cpp guest_runtime.cpp dualsense_haptics.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" "${NFS_ROOT}/src/runtime/abk_code.c" $<TARGET_OBJECTS:nfs_guest>)
 target_include_directories(nfsmw_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(nfsmw_android PRIVATE "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFS_ROOT}/src/runtime" "${NFSU2_ROOT}/src/runtime")
@@ -143,6 +143,25 @@ target_compile_definitions(nfsmw_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(nfsmw_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
 target_link_options(nfsmw_android PRIVATE "-uANativeActivity_onCreate")
 target_link_libraries(nfsmw_android PRIVATE native_app_glue android log vulkan dxvk_android d3dx_native aaudio dl)
+# In-game frame generation: Lossless Scaling's LSFG 3.1 (lsfg-vk, MIT, vendored in the NFSU2 checkout)
+# wrapped around DXVK's swap chain by lsfg_bridge.cpp, with the shaders read from the player's own
+# Lossless.dll. Its own shared library: volk defines globals named like the Vulkan functions, which in
+# libnfsmw_android would take the place of the driver's for DXVK. Only nfsLsfg* is exported.
+set(LSFG_ROOT "${NFSU2_ROOT}/third_party/lsfg-vk")
+set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_ANDROID_KHR CACHE STRING "" FORCE)   # the AHardwareBuffer functions, for framegen too
+add_subdirectory("${LSFG_ROOT}/thirdparty/volk" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-volk" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/thirdparty/dxbc" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-dxbc" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/thirdparty/pe-parse/pe-parser-library" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-pe-parse" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/framegen" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-framegen" EXCLUDE_FROM_ALL)
+file(GLOB LSFG_HOST_SOURCES "${LSFG_ROOT}/src/context.cpp" "${LSFG_ROOT}/src/mini/*.cpp" "${LSFG_ROOT}/src/extract/*.cpp" "${LSFG_ROOT}/src/utils/utils.cpp")
+add_library(nfs_lsfg SHARED lsfg_bridge.cpp ${LSFG_HOST_SOURCES})
+set_target_properties(nfs_lsfg PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(nfs_lsfg PRIVATE "${LSFG_ROOT}/include")
+target_compile_definitions(nfs_lsfg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+target_compile_options(nfs_lsfg PRIVATE -O2 -fexceptions -Wno-deprecated-declarations -Wno-unused-template)
+target_link_libraries(nfs_lsfg PRIVATE pe-parse dxbc lsfg-vk-framegen android log)
+target_link_options(nfs_lsfg PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-z,max-page-size=16384")
+target_link_libraries(nfsmw_android PRIVATE nfs_lsfg)
 if(NFS_GUEST_LTO)
     target_link_options(nfsmw_android PRIVATE -flto=thin "-Wl,--thinlto-jobs=4"
         "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")

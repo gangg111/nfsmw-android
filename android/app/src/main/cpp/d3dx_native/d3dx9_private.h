@@ -366,12 +366,46 @@ struct d3dx_native_profile
 };
 extern struct d3dx_native_profile d3dx_native_profile;
 unsigned long long d3dx_native_now_ns(void);
+/* The redundant-state filter (d3d9_bridge.cpp, state_shadow): nonzero when the device already holds the
+ * value, so the call is skipped; a failed call invalidates the shadow. With a state manager the calls go
+ * to the game's object, which reaches the device through the bridge and its filter. */
+void nfs_shadow_invalidate(void);
+void nfs_shadow_recording(int on);
+int nfs_shadow_render_state(unsigned long state, unsigned long value);
+int nfs_shadow_sampler_state(unsigned long sampler, unsigned long type, unsigned long value);
+int nfs_shadow_stage_state(unsigned long stage, unsigned long type, unsigned long value);
+int nfs_shadow_texture(unsigned long stage, const void *texture);
+int nfs_shadow_vertex_shader(const void *shader);
+int nfs_shadow_pixel_shader(const void *shader);
+#define D3DX_SKIP_SetRenderState(...) nfs_shadow_render_state(__VA_ARGS__)
+#define D3DX_SKIP_SetSamplerState(...) nfs_shadow_sampler_state(__VA_ARGS__)
+#define D3DX_SKIP_SetTextureStageState(...) nfs_shadow_stage_state(__VA_ARGS__)
+#define D3DX_SKIP_SetTexture(...) nfs_shadow_texture(__VA_ARGS__)
+#define D3DX_SKIP_SetVertexShader(...) nfs_shadow_vertex_shader(__VA_ARGS__)
+#define D3DX_SKIP_SetPixelShader(...) nfs_shadow_pixel_shader(__VA_ARGS__)
+#define D3DX_SKIP_SetFVF(...) 0
+#define D3DX_SKIP_SetTransform(...) 0
+#define D3DX_SKIP_LightEnable(...) 0
+#define D3DX_SKIP_SetLight(...) 0
+#define D3DX_SKIP_SetMaterial(...) 0
+#define D3DX_SKIP_SetNPatchMode(...) 0
+#define D3DX_SKIP_SetVertexShaderConstantF(...) 0
+#define D3DX_SKIP_SetVertexShaderConstantI(...) 0
+#define D3DX_SKIP_SetVertexShaderConstantB(...) 0
+#define D3DX_SKIP_SetPixelShaderConstantF(...) 0
+#define D3DX_SKIP_SetPixelShaderConstantI(...) 0
+#define D3DX_SKIP_SetPixelShaderConstantB(...) 0
 #define SET_D3D_STATE_(manager, device, method, ...) ({ \
-        unsigned long long _profile_start = d3dx_native_profile.enabled ? d3dx_native_now_ns() : 0; \
-        HRESULT _profile_hr = manager ? manager->lpVtbl->method(manager, __VA_ARGS__) \
-                : device->lpVtbl->method(device, __VA_ARGS__); \
-        if (_profile_start) { d3dx_native_profile.device_ns += d3dx_native_now_ns() - _profile_start; \
-                ++d3dx_native_profile.device_calls; } \
+        HRESULT _profile_hr = D3D_OK; \
+        if (manager || !D3DX_SKIP_##method(__VA_ARGS__)) \
+        { \
+            unsigned long long _profile_start = d3dx_native_profile.enabled ? d3dx_native_now_ns() : 0; \
+            _profile_hr = manager ? manager->lpVtbl->method(manager, __VA_ARGS__) \
+                    : device->lpVtbl->method(device, __VA_ARGS__); \
+            if (FAILED(_profile_hr) && !manager) nfs_shadow_invalidate(); \
+            if (_profile_start) { d3dx_native_profile.device_ns += d3dx_native_now_ns() - _profile_start; \
+                    ++d3dx_native_profile.device_calls; } \
+        } \
         _profile_hr; })
 #else
 #define SET_D3D_STATE_(manager, device, method, ...) (manager ? manager->lpVtbl->method(manager, __VA_ARGS__) \

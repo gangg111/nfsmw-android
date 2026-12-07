@@ -2,9 +2,6 @@ package com.nfsmw.androidevolved;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.app.AlertDialog;
-import android.widget.EditText;
-import android.widget.Toast;
 import org.json.JSONObject;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -27,20 +24,23 @@ final class RacingControlsView extends View {
     /** Touches outside every control drive the game's mouse: x/y as fractions of the view, phase 0 down, 1 move, 2 up. */
     interface Pointer { void touch(float x, float y, int phase); }
     // Special controls that do not map to a DirectInput scan code.
-    private static final int MODE = -1, TEXT = -2, STICK = -3, EDIT = -5;
-    private static final int ROUND = 0, PEDAL = 1, WHEEL = 2;
+    private static final int MODE = -1, TEXT = -2, STICK = -3, EDIT = -5, GEARS = -6;
+    private static final int ROUND = 0, PEDAL = 1, WHEEL = 2, SHIFTER = 3;
+    // The gear shifter: one tall button, its upper half shifts up (Left Shift), the lower half down (Left Ctrl).
+    private static final int SHIFT_UP = 0x2a, SHIFT_DOWN = 0x1d;
+    private static final int PEDAL_GREY = 0xFF141C26;   // gas and brake: the same dark fill as the round buttons
     private final Keys keys;
     private Pointer pointer;
     private int pointerId=-1;
     private float pointerX, pointerY;
     private boolean pointerVisible;
     private final Runnable textInput;
-    private final Runnable configureTilt;
-    private final Runnable configureFrameLimit;
+    private final Runnable openOptions;   // the activity's options menu (GameMenu)
     private String style;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint toolbarText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private final ArrayList<Control> controls = new ArrayList<>();
     private final HashMap<Integer, Control> fingers = new HashMap<>();
@@ -60,30 +60,42 @@ final class RacingControlsView extends View {
         final String icon;
         final int scan, shape, color;
         final RectF original;
+        final RectF home = new RectF();   // the default spot and size, for the editor's Default
         String id;
         int held;
         boolean hidden;   // not drawn or touchable outside the editor
         float steering;
+        int gearKey;      // the shifter: the key its press sends, by the half it started in
         Control(float x, float y, float w, float h, int shape, String icon, int scan, int color) {
             area = new RectF(x, y, x+w, y+h); original=new RectF(area); this.shape=shape; this.icon=icon; this.scan=scan; this.color=color;
         }
     }
-    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable configureTilt, Runnable configureFrameLimit) {
+    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable openOptions) {
         super(context); this.keys=keys; this.textInput=textInput;
         layouts=context.getSharedPreferences("touch_layouts_v1",Context.MODE_PRIVATE);
-        style=layouts.getString("style","classic");this.configureTilt=configureTilt;this.configureFrameLimit=configureFrameLimit;
+        style=layouts.getString("style","classic");this.openOptions=openOptions;
+        // Once: the classic driving layout starts over from the Underground 2 defaults (sizes and spots),
+        // which the positions and sizes saved before would otherwise override.
+        if(!layouts.getBoolean("defaults.u2.v1",false)) {
+            SharedPreferences.Editor reset=layouts.edit();
+            for(String key:layouts.getAll().keySet())
+                if(key.startsWith("v2.race.")&&key.length()>8&&(Character.isDigit(key.charAt(8))||key.charAt(8)=='-'))reset.remove(key);
+            reset.putBoolean("defaults.u2.v1",true).apply();
+        }
         setContentDescription(tr("Controles del juego"));
         setHapticFeedbackEnabled(true);
         line.setStyle(Paint.Style.STROKE);line.setStrokeCap(Paint.Cap.ROUND);line.setStrokeJoin(Paint.Join.ROUND);
         text.setTextAlign(Paint.Align.CENTER);text.setTypeface(Typeface.create("sans-serif-condensed",Typeface.BOLD));
+        toolbarText.setTextAlign(Paint.Align.CENTER);toolbarText.setTypeface(GameMenu.font(context,true));
     }
     private void add(float x, float y, float size, String icon, int scan) {add(x,y,size,size,ROUND,icon,scan,0);}
     private void add(float x, float y, float w, float h, int shape, String icon, int scan, int color) {
         Control c=new Control(x,y,w,h,shape,icon,scan,color);
         // v2: icon layout; positions saved for the old captioned buttons do not apply.
         c.id="v2."+(racing?"race."+(style.equals("classic")?"":style+"."):"menu.")+scan;
-        float factor=layouts.getFloat(c.id+".size",1);
+        float factor=layouts.getFloat(c.id+".size",defaultSize);
         float sw=getWidth()/scale,sh=getHeight()/scale,cx=c.area.centerX(),cy=c.area.centerY();
+        c.home.set(cx-w*defaultSize/2,cy-h*defaultSize/2,cx+w*defaultSize/2,cy+h*defaultSize/2);clamp(c.home);
         if(layouts.contains(c.id+".ex")) {   // distance from the nearest edge: same spot on every screen shape
             cx=fromEdge(layouts.getFloat(c.id+".ex",cx),sw);cy=fromEdge(layouts.getFloat(c.id+".ey",cy),sh);
         } else if(layouts.contains(c.id+".x")) {
@@ -97,17 +109,31 @@ final class RacingControlsView extends View {
         c.hidden=c.scan!=EDIT&&layouts.getBoolean(c.id+".hidden",false);
         clamp(c);controls.add(c);
     }
-    private void clamp(Control c) {
+    private float defaultSize=1;   // the size factor a control starts with, before the player resizes it
+    /** A control centred ex, ey from the nearest edge (negative: from the right or bottom), size factor. */
+    private void addAt(float ex, float ey, float size, float diameter, String icon, int scan) {addAt(ex,ey,size,diameter,diameter,ROUND,icon,scan,0);}
+    private void addAt(float ex, float ey, float size, float w, float h, int shape, String icon, int scan, int color) {
+        float sw=getWidth()/scale,sh=getHeight()/scale;
+        defaultSize=size;add(fromEdge(ex,sw)-w/2,fromEdge(ey,sh)-h/2,w,h,shape,icon,scan,color);defaultSize=1;
+    }
+    private void clamp(Control c) { clamp(c.area); }
+    private void clamp(RectF a) {
         float w=getWidth()/scale,h=getHeight()/scale;
-        float dx=c.area.left<4?4-c.area.left:c.area.right>w-4?w-4-c.area.right:0;
-        float dy=c.area.top<4?4-c.area.top:c.area.bottom>h-4?h-4-c.area.bottom:0;
-        c.area.offset(dx,dy);
+        float dx=a.left<4?4-a.left:a.right>w-4?w-4-a.right:0;
+        float dy=a.top<4?4-a.top:a.bottom>h-4?h-4-a.bottom:0;
+        a.offset(dx,dy);
     }
     @Override protected void onSizeChanged(int w,int h,int oldw,int oldh) { layoutControls(); }
     void setGameMode(boolean driving) {
         if(editing||lastGameMode==driving)return;
         lastGameMode=driving;racing=driving;layoutControls();
     }
+    /** The gear shifter only matters with the manual transmission or in a drag race (the game's state:
+     *  1 yes, 0 automatic, -1 not read yet, then it shows). The layout editor shows it always. */
+    private int manualGears=-1;
+    void setManualGears(int value) { if(value!=manualGears){manualGears=value;if(gearsOff())for(Control c:controls)if(c.scan==GEARS&&c.held>0){c.held=1;release(c);}invalidate();} }
+    private boolean gearsOff() { return manualGears==0; }
+    private boolean gearsOff(Control c) { return c.scan==GEARS&&gearsOff()&&!editing; }
     boolean isDriving() {return racing&&!editing&&!hiddenByGamepad;}
     /** A physical gamepad is connected: get out of the way until the screen is touched. */
     /** The pad was used while the controls were showing after a touch: get out of the way again. */
@@ -126,39 +152,41 @@ final class RacingControlsView extends View {
         if(getWidth()==0)return;
         scale=Math.min(getResources().getDisplayMetrics().density, getWidth()/820f);
         float w=getWidth()/scale, h=getHeight()/scale, bottom=h-20;
-        add(w-62,16,46,"settings",EDIT);
-        add(w-118,16,46,racing?"menu":"wheel",MODE);
         if(racing) {
-            add(16,16,46,"pause",1);
+            // While driving the defaults are the layout set up in the Underground 2 port: centres as distances
+            // from the nearest edge (negative: from the right or bottom) and a size factor.
+            addAt(-39,27,1,46,"settings",EDIT);
+            addAt(-95,27,1,46,"menu",MODE);
+            addAt(24,24,.68f,46,"pause",1);
             // Most Wanted PC keyboard defaults.
-            add(72,16,46,"reset",0x13);   // Respot: R
-            add(128,16,46,"map",0x32);    // World map: M
-            add(184,16,46,"sms",0x0f);    // Text messages: Tab
+            addAt(84,24,.73f,46,"reset",0x13);   // Respot: R
+            addAt(132,24,.73f,46,"map",0x32);    // World map: M
+            addAt(180,24,.73f,46,"sms",0x0f);    // Text messages: Tab
             if(style.equals("classic")) {
-                add(20,bottom-92,92,"left",0xcb);
-                add(124,bottom-92,92,"right",0xcd);
-                add(228,bottom-66,62,"handbrake",0x39);   // Handbrake: Space
-                add(30,bottom-160,52,"shiftUp",0x2a);     // Shift Up: Left Shift
-                add(92,bottom-160,52,"shiftDown",0x1d);   // Shift Down: Left Control
-                add(154,bottom-160,52,"camera",0x2e);
-                add(w-110,bottom-150,90,150,PEDAL,"gas",0xc8,0xFF1E7A4A);
-                add(w-206,bottom-108,82,108,PEDAL,"brake",0xd0,0xFF8A2A2A);
+                addAt(72,-48,.8f,92,"left",0xcb);
+                addAt(156,-48,.8f,92,"right",0xcd);
+                addAt(-228,-48,.6f,62,"handbrake",0x39);   // Handbrake: Space
+                addAt(120,-300,1,58,128,SHIFTER,"shifter",GEARS,0);   // Shift Up/Down: Left Shift/Control
+                addAt(-36,108,1,52,"camera",0x2e);
+                addAt(-58,-77,.8f,90,150,PEDAL,"gas",0xc8,PEDAL_GREY);
+                addAt(-147,-56,.7f,104,74,PEDAL,"brake",0xd0,PEDAL_GREY);   // wide, like a real brake pedal
                 // Nitrous (Left Alt) is the NOS zone at the top of the gas pedal.
                 add(w-280,bottom-142,56,"speedbreaker",0x9d); // GAME_ACTION_GAMEBREAKER: Right Control
             } else {
                 boolean xbox=style.equals("xbox");
                 add(24,bottom-160,160,160,WHEEL,"stick",STICK,0);
-                add(w-106,bottom-150,86,150,PEDAL,"gas",0xc8,0xFF1E7A4A);
-                add(w-198,bottom-108,78,108,PEDAL,"brake",0xd0,0xFF8A2A2A);
+                add(w-106,bottom-150,86,150,PEDAL,"gas",0xc8,PEDAL_GREY);
+                add(w-209,bottom-72,100,72,PEDAL,"brake",0xd0,PEDAL_GREY);
                 add(w-252,bottom-178,58,xbox?"A":"×",0x39);
                 add(w-186,bottom-238,58,xbox?"B":"○",0x38);
                 add(w-318,bottom-238,58,xbox?"X":"□",0x2e);
                 add(w-252,bottom-298,58,xbox?"Y":"△",0x30);
                 add(w-186,bottom-310,52,"speedbreaker",0x9d);
-                add(30,bottom-228,52,"shiftUp",0x2a);
-                add(92,bottom-228,52,"shiftDown",0x1d);
+                add(40,bottom-292,56,120,SHIFTER,"shifter",GEARS,0);
             }
         } else {
+            add(w-62,16,46,"settings",EDIT);
+            add(w-118,16,46,"wheel",MODE);
             float pad=60,cx=24+pad*1.5f,cy=bottom-pad*1.5f;
             add(cx-pad/2,cy-pad*1.5f,pad,"up",0xc8);
             add(cx-pad/2,cy+pad*.5f,pad,"down",0xd0);
@@ -175,24 +203,21 @@ final class RacingControlsView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if(hudEditing){   // the game HUD editor: the controls faint, the game's zones to drag
+            int saved=canvas.save();canvas.scale(scale,scale);
+            canvas.saveLayerAlpha(null,60);for(Control c:controls)if(!c.hidden)drawControl(canvas,c);canvas.restore();
+            drawGrid(canvas);drawHudEditor(canvas);canvas.restoreToCount(saved);return;
+        }
         if(hiddenByGamepad&&!editing)return;
         canvas.save(); canvas.scale(scale,scale);
         if(editing){canvas.drawColor(0x55000000);drawGrid(canvas);}
         for(Control c:controls) {
+            if(gearsOff(c))continue;
             if(!c.hidden){drawControl(canvas,c);continue;}
             if(!editing)continue;
             canvas.saveLayerAlpha(null,70);drawControl(canvas,c);canvas.restore();   // hidden: faint ghost in the editor
         }
-        if(editing) {
-            float w=getWidth()/scale;
-            drawToolbarButton(canvas,new RectF(w/2-250,18,w/2-150,58),tr("RESTABLECER"));
-            drawToolbarButton(canvas,new RectF(w/2-142,18,w/2-102,58),"−");
-            drawToolbarButton(canvas,new RectF(w/2-94,18,w/2-54,58),"+");
-            drawToolbarButton(canvas,new RectF(w/2-46,18,w/2+58,58),tr("GUARDAR"));
-            drawToolbarButton(canvas,new RectF(w/2+66,18,w/2+170,58),tr("CANCELAR"));
-            drawToolbarButton(canvas,new RectF(w/2-65,70,w/2+65,106),tr("OPCIONES"));
-            if(selected!=null&&selected.scan!=EDIT)drawToolbarButton(canvas,new RectF(w/2+75,70,w/2+175,106),tr(selected.hidden?"MOSTRAR":"OCULTAR"));
-        }
+        if(editing)drawEditorPanel(canvas);
         canvas.restore();
         // No pointer arrow: touch drives the game's mouse invisibly.
     }
@@ -202,26 +227,29 @@ final class RacingControlsView extends View {
         int ink=on?ACCENT:0xE6FFFFFF;
         line.setStrokeWidth(Math.max(1.6f,r*.06f));
         if(c.shape==PEDAL) {
-            float corner=c.area.width()*.28f;
-            boolean nos=racing&&isGas(c), fire=nos&&nitroKeyDown&&!editing;
-            fill.setColor(on?0xD0FF9A32:(c.color&0x00FFFFFF)|0x99000000);
-            canvas.drawRoundRect(c.area,corner,corner,fill);
-            // Grip ridges like a real pedal, then the direction it drives.
-            line.setColor(on?0xFFFFE2B8:0x66FFFFFF);
-            float span=c.area.width()*.28f;
-            for(int i=0;i<4;++i){float y=c.area.top+c.area.height()*(.52f+i*.11f);canvas.drawLine(cx-span,y,cx+span,y,line);}
-            if(fire) {   // floods the pedal from its centre, then keeps burning; the grip ridges stay on top
-                drawBlueFire(canvas,c,corner);
-                line.setColor(0xCCFFFFFF);
-                for(int i=0;i<4;++i){float y=c.area.top+c.area.height()*(.52f+i*.11f);canvas.drawLine(cx-span,y,cx+span,y,line);}
-            }
-            line.setColor(picked?0xFFFFCF69:fire?0xFFA8E4FF:on?0xFFFFD18A:0x99FFFFFF);
-            canvas.drawRoundRect(c.area,corner,corner,line);
-            line.setColor(fire?0xFFFFFFFF:ink);line.setStrokeWidth(Math.max(2.4f,c.area.width()*.06f));
-            chevron(canvas,cx,c.area.top+c.area.height()*(nos?.31f:.27f),c.area.width()*.22f,c.icon.equals("gas"));
-            if(nos)drawNos(canvas,c,fire?0xFFFFFFFF:on?0xFFFFE2B8:0xE6FFFFFF);
+            boolean gas=c.icon.equals("gas"),nos=racing&&isGas(c), fire=nos&&nitroKeyDown&&!editing;
+            float corner=c.area.width()*(gas?.27f:.16f);
+            Path outline=pedalOutline(c,corner,0);
+            // The same two layers as a round button (shadow, then the dark fill), so both read as one colour.
+            if(!on){fill.setColor(0x55000000);canvas.drawPath(pedalOutline(c,corner,r*.06f),fill);}
+            fill.setColor(on?0xD09EA4AB:(c.color&0x00FFFFFF)|0x8C000000);   // pressed: light grey
+            canvas.drawPath(outline,fill);
+            if(fire)drawBlueFire(canvas,c,corner);   // floods the gas pedal from its centre, then keeps burning
+            // Diagonal grip ridges like a real pedal, on top of the flame.
+            line.setColor(fire?0xCCFFFFFF:on?0xFFFFFFFF:0xB3FFFFFF);
+            drawRidges(canvas,c,gas);
+            line.setStrokeWidth(Math.max(1.6f,r*.06f));
+            line.setColor(picked?0xFFFFCF69:fire?0xFFA8E4FF:on?0xFFE4E7EA:0x99FFFFFF);
+            canvas.drawPath(outline,line);
+            if(nos)drawNos(canvas,c,fire||on?0xFFFFFFFF:0xE6FFFFFF);
             if(fire)postInvalidateOnAnimation();
             return;
+        }
+        if(c.shape==SHIFTER){drawShifter(canvas,c,picked);return;}
+        if(c.icon.equals("camera")) {   // the camera alone, without the round button under it
+            if(picked){line.setColor(0xFFFFCF69);canvas.drawCircle(cx,cy,r-line.getStrokeWidth()/2,line);}
+            line.setColor(ink);fill.setColor(ink);line.setStrokeWidth(Math.max(2.2f,r*.1f));
+            drawIcon(canvas,c,cx,cy,r*1.6f,on);return;
         }
         fill.setColor(0x55000000);canvas.drawCircle(cx,cy+r*.06f,r,fill);
         fill.setColor(on?0xD0FF9A32:0x8C141C26);canvas.drawCircle(cx,cy,r,fill);
@@ -238,10 +266,77 @@ final class RacingControlsView extends View {
         line.setColor(ink);fill.setColor(ink);line.setStrokeWidth(Math.max(2.2f,r*.1f));
         drawIcon(canvas,c,cx,cy,r,on);
     }
+    /** The gear shifter: a pill with outlined double chevrons up top (shift up), the H gate of a manual
+     *  gearbox in the middle and the chevrons pointing down at the bottom (shift down). The pressed half lights. */
+    private void drawShifter(Canvas canvas,Control c,boolean picked) {
+        RectF a=c.area;float w=a.width(),h=a.height(),cx=a.centerX(),cy=a.centerY(),corner=w/2;
+        fill.setColor(0x55000000);canvas.drawRoundRect(a.left,a.top+w*.03f,a.right,a.bottom+w*.03f,corner,corner,fill);
+        fill.setColor(0x8C141C26);canvas.drawRoundRect(a,corner,corner,fill);
+        line.setStrokeWidth(Math.max(1.6f,w*.03f));
+        line.setColor(picked?0xFFFFCF69:0x8CFFFFFF);
+        float in=line.getStrokeWidth()/2;
+        canvas.drawRoundRect(a.left+in,a.top+in,a.right-in,a.bottom-in,corner-in,corner-in,line);
+        boolean up=c.held>0&&c.gearKey==SHIFT_UP,down=c.held>0&&c.gearKey==SHIFT_DOWN;
+        // The H gate: 1 3 5 on top, 2 4 below, reverse beside 5 left out like the picture.
+        float gw=w*.30f,gh=h*.10f,dot=w*.075f,x0=cx-gw,x2=cx+gw,y0=cy-gh,y1=cy+gh;
+        // The chevrons as wide as the gate (its outer dots), flatter than 45 degrees to fit the height, and
+        // with a hollow at least three strokes thick so no tiny empty squares are left inside.
+        float s=gw+dot,stroke=Math.max(1.2f,w*.026f),t=Math.max(s*.28f,stroke*3.2f);
+        // Pressed: only the arrows of that half turn blue, the button itself stays as it is.
+        doubleChevron(canvas,cx,a.top+h*.06f,s,s*.6f,t,stroke,true,up?0xFF3D9BFF:0xE6FFFFFF);
+        doubleChevron(canvas,cx,a.bottom-h*.06f,s,s*.6f,t,stroke,false,down?0xFF3D9BFF:0xE6FFFFFF);
+        fill.setColor(0xE6FFFFFF);line.setColor(0xE6FFFFFF);line.setStrokeWidth(dot*.9f);
+        Paint.Cap cap=line.getStrokeCap();line.setStrokeCap(Paint.Cap.BUTT);
+        canvas.drawLine(x0,y0,x0,y1,line);canvas.drawLine(cx,y0,cx,y1,line);
+        canvas.drawLine(x0,cy,x2+dot*.45f,cy,line);canvas.drawLine(x2,y0,x2,cy,line);
+        line.setStrokeCap(cap);
+        for(float x:new float[]{x0,cx,x2})canvas.drawCircle(x,y0,dot,fill);
+        for(float x:new float[]{x0,cx})canvas.drawCircle(x,y1,dot,fill);
+    }
+    /** Two outlined chevrons, apex at y (pointing up) or the tip at y (pointing down): arms s to each side
+     *  dropping by rise, t thick. */
+    private void doubleChevron(Canvas canvas,float cx,float y,float s,float rise,float t,float stroke,boolean up,int color) {
+        line.setColor(color);line.setStrokeWidth(stroke);Paint.Join join=line.getStrokeJoin();line.setStrokeJoin(Paint.Join.MITER);
+        float d=up?1:-1;
+        for(int i=0;i<2;++i) {
+            float ay=y+d*i*(t+stroke*2.2f);   // the second one just below (above) the first, a stroke apart
+            path.reset();path.moveTo(cx,ay);path.lineTo(cx+s,ay+d*rise);path.lineTo(cx+s,ay+d*(rise+t));path.lineTo(cx,ay+d*t);
+            path.lineTo(cx-s,ay+d*(rise+t));path.lineTo(cx-s,ay+d*rise);path.close();
+            canvas.drawPath(path,line);
+        }
+        line.setStrokeJoin(join);
+    }
+    /** The pedal's outline, moved down by dy: the gas a tall rounded rectangle, the brake a rounded trapezoid
+     *  narrowing towards the bottom. */
+    private Path pedalOutline(Control c,float corner,float dy) {
+        RectF a=c.area;Path p=new Path();
+        if(c.icon.equals("gas")){p.addRoundRect(a.left,a.top+dy,a.right,a.bottom+dy,corner,corner,Path.Direction.CW);return p;}
+        float w=a.width(),h=a.height(),in=w*.09f,top=a.top+dy,bottom=a.bottom+dy;
+        // Corners rounded with quadratic joins: top corners square-ish, bottom ones follow the slanted sides.
+        float k=Math.min(corner,h*.3f),slope=in/h;
+        p.moveTo(a.left+k,top);p.lineTo(a.right-k,top);p.quadTo(a.right,top,a.right-slope*k,top+k);
+        p.lineTo(a.right-in+slope*k,bottom-k);p.quadTo(a.right-in,bottom,a.right-in-k,bottom);
+        p.lineTo(a.left+in+k,bottom);p.quadTo(a.left+in,bottom,a.left+in-slope*k,bottom-k);
+        p.lineTo(a.left+slope*k,top+k);p.quadTo(a.left,top,a.left+k,top);p.close();
+        return p;
+    }
+    /** Five diagonal ridges with round ends, rising to the right: under the NOS logo on the gas,
+     *  across the middle of the brake. The first and last are short, cut by the ridge area's corners. */
+    private void drawRidges(Canvas canvas,Control c,boolean gas) {
+        RectF a=c.area;float w=a.width(),h=a.height();
+        float x0=a.left+w*(gas?.21f:.15f),x1=a.left+w*(gas?.80f:.83f),y0=a.top+h*(gas?.30f:.22f),y1=a.top+h*(gas?.90f:.78f);
+        line.setStrokeWidth(w*(gas?.075f:.055f));Paint.Cap cap=line.getStrokeCap();line.setStrokeCap(Paint.Cap.ROUND);
+        final int n=5;float from=x0+y0,to=x1+y1;
+        for(int i=0;i<n;++i) {   // the line x + y = k, cut to the ridge area
+            float k=from+(i+.5f)*(to-from)/n,xa=Math.max(x0,k-y1),xb=Math.min(x1,k-y0);
+            if(xb>xa)canvas.drawLine(xa,k-xa,xb,k-xb,line);
+        }
+        line.setStrokeCap(cap);
+    }
     private int faceColor(Control c) {
         if(!racing||style.equals("classic")||c.icon.length()!=1)return 0;
-        if(c.scan==0x2a)return style.equals("xbox")?0xff74df8e:0xff80b8ff;
-        if(c.scan==0x39)return 0xffff7f86;
+        if(c.scan==0x39)return style.equals("xbox")?0xff74df8e:0xff80b8ff;
+        if(c.scan==0x38)return 0xffff7f86;
         if(c.scan==0x2e)return style.equals("xbox")?0xff80b8ff:0xffdd9cf4;
         return style.equals("xbox")?0xffffd778:0xff74dfb3;
     }
@@ -267,8 +362,10 @@ final class RacingControlsView extends View {
                 canvas.drawCircle(cx,cy,s*.9f,line);canvas.drawCircle(cx,cy,s*.2f,fill);
                 canvas.drawLine(cx-s*.9f,cy,cx+s*.9f,cy,line);canvas.drawLine(cx,cy,cx,cy+s*.9f,line);break;
             case "camera":
-                canvas.drawRoundRect(cx-s*.85f,cy-s*.45f,cx+s*.85f,cy+s*.6f,s*.2f,s*.2f,line);
-                canvas.drawRect(cx-s*.35f,cy-s*.7f,cx+s*.1f,cy-s*.45f,fill);canvas.drawCircle(cx,cy+s*.08f,s*.3f,line);break;
+                // The game's camera view (C): a filled video camera, a rounded body and the lens widening to the right.
+                canvas.drawRoundRect(cx-s*.95f,cy-s*.52f,cx+s*.49f,cy+s*.52f,s*.2f,s*.2f,fill);
+                path.reset();path.moveTo(cx+s*.42f,cy-s*.26f);path.lineTo(cx+s*.95f,cy-s*.52f);
+                path.lineTo(cx+s*.95f,cy+s*.52f);path.lineTo(cx+s*.42f,cy+s*.26f);path.close();canvas.drawPath(path,fill);break;
             case "handbrake":
                 canvas.drawCircle(cx,cy,s*.62f,line);
                 canvas.drawArc(cx-s*.95f,cy-s*.95f,cx+s*.95f,cy+s*.95f,130,100,false,line);
@@ -415,10 +512,146 @@ final class RacingControlsView extends View {
         text.setTextSize(size);text.setColor(color!=0?color:on?ACCENT:0xF0FFFFFF);
         canvas.drawText(value,x,y-(text.ascent()+text.descent())/2,text);
     }
-    private void drawToolbarButton(Canvas canvas,RectF area,String label) {
-        fill.setColor(0xE014202C);canvas.drawRoundRect(area,12,12,fill);
-        text.setColor(ACCENT);text.setTextSize(label.length()>2?12:24);
-        canvas.drawText(label,area.centerX(),area.centerY()-(text.ascent()+text.descent())/2,text);
+    // Editor panel
+    // The layout editor's tools drawn like the game's option screens (GameMenu): a striped black panel with
+    // white corner marks and a striped title band, khaki rows (the size on the game's gold segments, the exact
+    // width in pixels and the visibility between gold chevrons) and key-cap buttons. It starts in the middle
+    // of the screen, where the controls are not, and its title band drags it anywhere.
+    private static final float PANEL_W=330, TITLE_H=36, ROW_H=36, BUTTON_H=32;
+    private static final int ROWS=3;   // size, pixels, visible
+    private static final int KHAKI=0xFFC8C496, ORANGE=0xFFD08A2C, GOLD=0xFFC69A2E, CORNER=0xFFF4F2EA;
+    private float panelX=Float.NaN, panelY;   // top left, in layout units; NaN: not placed yet
+    private boolean panelDrag, sizeDrag; private float panelGrabX, panelGrabY;
+    private RectF panelRect() {
+        float w=getWidth()/scale,h=getHeight()/scale,height=TITLE_H+ROWS*ROW_H+16+2*BUTTON_H+18;
+        if(Float.isNaN(panelX)){panelX=(w-PANEL_W)/2;panelY=(h-height)/2;}
+        panelX=Math.max(8,Math.min(w-PANEL_W-8,panelX));panelY=Math.max(8,Math.min(h-height-8,panelY));
+        return new RectF(panelX,panelY,panelX+PANEL_W,panelY+height);
+    }
+    private RectF panelRow(int i) { RectF p=panelRect(); float top=p.top+TITLE_H+6+i*ROW_H; return new RectF(p.left+8,top,p.right-8,top+ROW_H); }
+    private RectF panelButton(int i) {   // 0 Save, 1 Cancel, 2 Default, 3 Options: two rows of two
+        RectF p=panelRect(); float top=p.top+TITLE_H+ROWS*ROW_H+16+(i/2)*(BUTTON_H+6), half=(PANEL_W-26)/2, left=p.left+8+(i%2)*(half+10);
+        return new RectF(left,top,left+half,top+BUTTON_H);
+    }
+    private RectF sizeBar(RectF row) { return new RectF(row.left+row.width()*.44f,row.top,row.right-8,row.bottom); }
+    private RectF leftArrow(RectF row) { return new RectF(row.left+row.width()*.44f,row.top+6,row.left+row.width()*.44f+18,row.bottom-6); }
+    private RectF rightArrow(RectF row) { return new RectF(row.right-26,row.top+6,row.right-8,row.bottom-6); }
+    private float sizeFactor() { return selected==null?1:selected.area.width()/selected.original.width(); }
+    private void setSizeFactor(float factor) {
+        if(selected==null)return;
+        resizeSelected(Math.max(.55f,Math.min(2.5f,factor))-sizeFactor());
+    }
+    private void panelStripes(Canvas canvas,RectF r,int color,float width,float period) {
+        canvas.save();canvas.clipRect(r);fill.setColor(color);
+        for(float x=r.left-r.height();x<r.right;x+=period){
+            path.reset();path.moveTo(x,r.bottom);path.lineTo(x+width,r.bottom);path.lineTo(x+width+r.height(),r.top);path.lineTo(x+r.height(),r.top);path.close();
+            canvas.drawPath(path,fill);
+        }
+        canvas.restore();
+    }
+    private void panelCorner(Canvas canvas,float x,float y,float dx,float dy) { canvas.drawLine(x,y,x+dx,y,line);canvas.drawLine(x,y,x,y+dy,line); }
+    private void drawEditorPanel(Canvas canvas) {
+        RectF p=panelRect();
+        float width=line.getStrokeWidth();Paint.Cap cap=line.getStrokeCap();
+        fill.setColor(0xF2000000);canvas.drawRect(p,fill);
+        panelStripes(canvas,p,0xFF0A0A0A,5,10);
+        RectF band=new RectF(p.left,p.top,p.right,p.top+TITLE_H);
+        fill.setColor(0xFF040404);canvas.drawRect(band,fill);panelStripes(canvas,band,0xFF1F1F1F,6,12);
+        fill.setColor(0xFF262626);canvas.drawRect(p.left,band.bottom,p.right,band.bottom+3,fill);
+        line.setStrokeCap(Paint.Cap.BUTT);line.setStrokeWidth(2.2f);line.setColor(CORNER);
+        float o=6,a=12;
+        panelCorner(canvas,p.left-o,p.top-o,a,a);panelCorner(canvas,p.right+o,p.top-o,-a,a);
+        panelCorner(canvas,p.left-o,p.bottom+o,a,-a);panelCorner(canvas,p.right+o,p.bottom+o,-a,-a);
+        panelText(canvas,tr("Editar controles"),p.left+12,band.centerY(),17,0xFFF0EEE6,Paint.Align.LEFT);
+        boolean picked=selected!=null&&selected.scan!=EDIT;
+        // Size: the game's gold segments (empty at the smallest size).
+        RectF row=panelRow(0);
+        panelText(canvas,tr("Tamaño"),row.left+row.width()*.40f,row.centerY(),15,picked?ORANGE:KHAKI,Paint.Align.RIGHT);
+        RectF bar=sizeBar(row);float cy=bar.centerY(),l=bar.left+4,r=bar.right-4,seg=(r-l)/10;
+        fill.setColor(0xFF2E2E2E);canvas.drawRect(l-2,cy-5,r+2,cy+5,fill);fill.setColor(0xFF1E1E1E);canvas.drawRect(l-1,cy-4,r+1,cy+4,fill);
+        if(picked){
+            float f=(sizeFactor()-.55f)/(2.5f-.55f),end=l+(r-l)*Math.max(0,Math.min(1,f));
+            canvas.save();canvas.clipRect(l,cy-6,end,cy+6);fill.setColor(GOLD);
+            for(int i=0;i<10;i++)canvas.drawRoundRect(new RectF(l+i*seg+1.2f,cy-3,l+(i+1)*seg-1.2f,cy+3),2,2,fill);
+            canvas.restore();
+        }
+        // Pixels: the control's width on the screen, a pixel smaller or bigger per chevron.
+        row=panelRow(1);
+        panelText(canvas,tr("Píxeles"),row.left+row.width()*.40f,row.centerY(),15,KHAKI,Paint.Align.RIGHT);
+        if(picked){
+            panelText(canvas,Math.round(selected.area.width()*scale)+" px",(leftArrow(row).right+rightArrow(row).left)/2,row.centerY(),15,0xFFFDFDFD,Paint.Align.CENTER);
+            goldChevron(canvas,leftArrow(row),-1);goldChevron(canvas,rightArrow(row),1);
+        }
+        // Visible: Yes/No between the chevrons.
+        row=panelRow(2);
+        panelText(canvas,tr("Visible"),row.left+row.width()*.40f,row.centerY(),15,KHAKI,Paint.Align.RIGHT);
+        if(picked){
+            panelText(canvas,tr(selected.hidden?"No":"Sí"),(leftArrow(row).right+rightArrow(row).left)/2,row.centerY(),15,0xFFFDFDFD,Paint.Align.CENTER);
+            goldChevron(canvas,leftArrow(row),-1);goldChevron(canvas,rightArrow(row),1);
+        }
+        String[] labels={tr("Guardar"),tr("Cancelar"),tr("Predeterminado"),tr("Opciones")};
+        for(int i=0;i<4;i++){
+            RectF b=panelButton(i);
+            fill.setColor(0xFF000000);canvas.drawRoundRect(b,5,5,fill);
+            line.setStrokeWidth(1.6f);line.setColor(CORNER);canvas.drawRoundRect(new RectF(b.left+.8f,b.top+.8f,b.right-.8f,b.bottom-.8f),5,5,line);
+            panelText(canvas,labels[i],b.centerX(),b.centerY(),14,0xFFFCFCFC,Paint.Align.CENTER);
+        }
+        line.setStrokeWidth(width);line.setStrokeCap(cap);
+    }
+    private void panelText(Canvas canvas,String value,float x,float centerY,float size,int color,Paint.Align align) {
+        toolbarText.setTextSize(size);toolbarText.setColor(color);toolbarText.setTextAlign(align);toolbarText.setLetterSpacing(.06f);
+        canvas.drawText(value,x,centerY-(toolbarText.ascent()+toolbarText.descent())/2,toolbarText);
+        toolbarText.setLetterSpacing(0);
+    }
+    /** The game's gold chevron. */
+    private void goldChevron(Canvas canvas,RectF r,int direction) {
+        float cx=r.centerX(),cy=r.centerY(),h=r.height()*.46f,w=h*.62f,t=h*.55f,d=direction;
+        path.reset();
+        path.moveTo(cx-w*d,cy-h);path.lineTo(cx-w*d+t*d,cy-h);path.lineTo(cx+w*d,cy);
+        path.lineTo(cx-w*d+t*d,cy+h);path.lineTo(cx-w*d,cy+h);path.lineTo(cx+(w-t)*d,cy);path.close();
+        fill.setColor(0xFFD9A21A);canvas.drawPath(path,fill);
+    }
+    /** A touch on the panel: true when it took it (the finger then belongs to the panel until it lifts). */
+    private boolean panelTouch(int action,float x,float y) {
+        if(action==MotionEvent.ACTION_DOWN){
+            RectF p=panelRect();
+            if(!p.contains(x,y))return false;
+            if(y<p.top+TITLE_H){panelDrag=true;panelGrabX=x-panelX;panelGrabY=y-panelY;return true;}
+            boolean picked=selected!=null&&selected.scan!=EDIT;
+            RectF row=panelRow(0);
+            if(picked&&sizeBar(row).contains(x,y)){sizeDrag=true;slideSize(x);return true;}
+            row=panelRow(1);
+            if(picked&&grow(leftArrow(row)).contains(x,y)){stepPixels(-1);return true;}
+            if(picked&&grow(rightArrow(row)).contains(x,y)){stepPixels(1);return true;}
+            row=panelRow(2);
+            if(picked&&(grow(leftArrow(row)).contains(x,y)||grow(rightArrow(row)).contains(x,y))){selected.hidden=!selected.hidden;return true;}
+            for(int i=0;i<4;i++)if(panelButton(i).contains(x,y)){
+                if(i==0){saveLayout();editing=false;layoutControls();}
+                else if(i==1){editing=false;layoutControls();}
+                else if(i==2){for(Control c:controls){c.area.set(c.home);c.hidden=false;}selected=null;}
+                else showOptions();
+                return true;
+            }
+            return true;   // the panel's background: nothing under it is picked
+        }
+        if(action==MotionEvent.ACTION_MOVE){
+            if(panelDrag){panelX=x-panelGrabX;panelY=y-panelGrabY;return true;}
+            if(sizeDrag){slideSize(x);return true;}
+            return false;
+        }
+        if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){boolean mine=panelDrag||sizeDrag;panelDrag=sizeDrag=false;return mine;}
+        return false;
+    }
+    private static RectF grow(RectF r) { return new RectF(r.left-8,r.top-6,r.right+8,r.bottom+6); }
+    /** One screen pixel narrower or wider (rounded to whole pixels first), the height in proportion. */
+    private void stepPixels(int step) {
+        if(selected==null)return;
+        float px=Math.round(selected.area.width()*scale)+step;
+        setSizeFactor(px/scale/selected.original.width());
+    }
+    private void slideSize(float x) {
+        RectF bar=sizeBar(panelRow(0));
+        setSizeFactor(.55f+(2.5f-.55f)*Math.max(0,Math.min(1,(x-bar.left-4)/(bar.width()-8))));
     }
 
     // ---- Editor ------------------------------------------------------------------------------------------
@@ -465,21 +698,8 @@ final class RacingControlsView extends View {
     private boolean editTouch(MotionEvent e) {
         int action=e.getActionMasked(),index=e.getActionIndex();
         float x=e.getX(index)/scale,y=e.getY(index)/scale,w=getWidth()/scale;
+        if(e.getPointerCount()==1||action==MotionEvent.ACTION_DOWN)if(panelTouch(action,x,y)){invalidate();return true;}
         if(action==MotionEvent.ACTION_DOWN) {
-            if(x>=w/2-65&&x<=w/2+65&&y>=70&&y<=106) {showOptions();return true;}
-            if(x>=w/2+75&&x<=w/2+175&&y>=70&&y<=106&&selected!=null&&selected.scan!=EDIT) {
-                selected.hidden=!selected.hidden;invalidate();return true;
-            }
-            if(y>=18&&y<=58) {
-                boolean handled=true;
-                if(x>=w/2-250&&x<=w/2-150) {for(Control c:controls){c.area.set(c.original);c.hidden=false;}selected=null;}
-                else if(x>=w/2-142&&x<=w/2-102)resizeSelected(-.1f);
-                else if(x>=w/2-94&&x<=w/2-54)resizeSelected(.1f);
-                else if(x>=w/2-46&&x<=w/2+58) {saveLayout();editing=false;layoutControls();}
-                else if(x>=w/2+66&&x<=w/2+170) {editing=false;layoutControls();}
-                else handled=false;
-                if(handled) {invalidate();return true;}
-            }
             selected=hit(e.getX(index),e.getY(index));
             dragPointer=e.getPointerId(index);dragX=x;dragY=y;
             if(selected!=null){freeX=selected.area.centerX();freeY=selected.area.centerY();}
@@ -494,57 +714,143 @@ final class RacingControlsView extends View {
                 (action==MotionEvent.ACTION_POINTER_UP&&e.getPointerId(index)==dragPointer))dragPointer=-1;
         invalidate();return true;
     }
-    private void showOptions() {
-        new GameDialog(getContext()).setTitle(tr("Opciones de controles"))
-                .setItems(Lang.t(getContext(),new String[]{"Estilo: clásico / Xbox / PlayStation","Conducción por inclinación","Límite de FPS","Guardar layout con nombre","Cargar layout personalizado"}),(dialog,which)->{
-                    if(which==0)chooseStyle();else if(which==1)configureTilt.run();
-                    else if(which==2)configureFrameLimit.run();else if(which==3)saveNamedLayout();else loadNamedLayout();
-                }).setNegativeButton(tr("Cerrar"),null).show();
+    private void showOptions() { releaseAll(); openOptions.run(); }
+    boolean isEditing() {return editing||hudEditing;}
+
+    // ---- Game HUD editor ---------------------------------------------------------------------------------
+    // The game's HUD in four corner zones (widescreen.c, "The player's HUD layout"), dragged with a finger
+    // while the game runs: each move goes to the game at once. The activity keeps one layout per screen
+    // shape (folded, unfolded) and HUD package.
+    interface HudEditor { void moved(float[] offsets); void done(boolean save); }
+    private boolean hudEditing; private HudEditor hudEditor;
+    private final float[] hudBoxes=new float[24],hudFetched=new float[12],hudOffsets=new float[12];
+    private int hudZone=-1; private float hudLastX,hudLastY;
+    boolean isHudEditing() { return hudEditing; }
+    void startHudEditing(float[] offsets,HudEditor editor) {
+        releaseAll();hudEditing=true;hudEditor=editor;hudZone=-1;
+        System.arraycopy(offsets,0,hudOffsets,0,12);invalidate();
     }
-    private void chooseStyle() {
-        String[] ids={"classic","xbox","playstation"};
-        new GameDialog(getContext()).setTitle(tr("Estilo de conducción"))
-                .setSingleChoiceItems(Lang.t(getContext(),new String[]{"Clásico · flechas y pedales","Xbox · volante y A / B / X / Y","PlayStation · volante y × / ○ / □ / △"}),style.equals("classic")?0:style.equals("xbox")?1:2,(dialog,which)->{
-                    style=ids[which];layouts.edit().putString("style",style).apply();
-                    layoutControls();dialog.dismiss();
-                }).setNegativeButton(tr("Cancelar"),null).show();
+    /** The zones' boxes as the game drew them, and the offsets it drew them with. */
+    void setHudLayout(float[] boxes,float[] applied) {
+        System.arraycopy(boxes,0,hudBoxes,0,16);System.arraycopy(applied,0,hudFetched,0,12);
+        if(boxes.length>=20)System.arraycopy(boxes,16,minimapBox,0,4);
+        if(boxes.length>=28)System.arraycopy(boxes,20,hudBoxes,16,8);   // top and bottom centre zones
+        if(hudEditing)invalidate();
     }
-    private void saveNamedLayout() {
-        EditText name=new EditText(getContext());name.setSingleLine();name.setHint(tr("Nombre del layout"));
-        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(24)});
-        AlertDialog dialog=new GameDialog(getContext()).setTitle(tr(racing?"Guardar diseño de conducción":"Guardar diseño de menú"))
-                .setView(name).setPositiveButton(tr("Guardar"),null).setNegativeButton(tr("Cancelar"),null).create();
-        dialog.setOnShowListener(ignored->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-            String value=name.getText().toString().trim();if(value.isEmpty()) {name.setError(tr("Escribe un nombre"));return;}
-            try {
-                JSONObject data=new JSONObject();data.put("style",style);
-                for(Control c:controls) {JSONObject item=new JSONObject();
-                    item.put("x",c.area.centerX()/(getWidth()/scale));item.put("y",c.area.centerY()/(getHeight()/scale));
-                    item.put("ex",toEdge(c.area.centerX(),getWidth()/scale));item.put("ey",toEdge(c.area.centerY(),getHeight()/scale));
-                    item.put("size",c.area.width()/c.original.width());item.put("hidden",c.hidden);data.put(c.id,item);}
-                layouts.edit().putString("preset."+(racing?"race.":"menu.")+value,data.toString()).apply();
-                saveLayout();Toast.makeText(getContext(),tr("Layout guardado: %s",value),Toast.LENGTH_SHORT).show();dialog.dismiss();
-            }catch(org.json.JSONException exception) {name.setError(tr("No se pudo guardar el layout"));}
-        }));dialog.show();
+    // While driving, a tap on the game's minimap opens the world map (M, as the map button and the
+    // Underground 2 port). The box comes from the game (widescreen.c, minimap_target), the map is round.
+    private static final int MAP_SCAN = 0x32;
+    private final float[] minimapBox={Float.NaN,0,0,0};
+    private boolean onMinimap(float x,float y) {
+        if(!racing||!lastGameMode||Float.isNaN(minimapBox[0])||getWidth()==0)return false;   // only while the game says it is driving
+        float u=hudUnit(),cx=getWidth()/2f+(minimapBox[0]+minimapBox[2])/2*u,cy=getHeight()/2f+(minimapBox[1]+minimapBox[3])/2*u;
+        float dx=x-cx,dy=y-cy,radius=(minimapBox[2]-minimapBox[0])/2*u;
+        return dx*dx+dy*dy<=radius*radius;
     }
-    private void loadNamedLayout() {
+    private void tapKey(int scan) {
+        keys.set(scan,true);postDelayed(()->keys.set(scan,false),80);
+        performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+    }
+    /** HUD units (from the screen centre) to view pixels: the height's 480 lines, or the width's 640. */
+    private float hudUnit() { float w=getWidth(),h=getHeight(); return w/h>=4f/3?h/480f:w/640f; }
+    private RectF hudZoneRect(int zone) {
+        if(Float.isNaN(hudBoxes[zone*4])||getWidth()==0)return null;
+        float u=hudUnit(),cx=getWidth()/2f,cy=getHeight()/2f;
+        float dx=hudOffsets[zone*2]-hudFetched[zone*2],dy=hudOffsets[zone*2+1]-hudFetched[zone*2+1];
+        return new RectF(cx+(hudBoxes[zone*4]+dx)*u-6,cy+(hudBoxes[zone*4+1]+dy)*u-6,
+                cx+(hudBoxes[zone*4+2]+dx)*u+6,cy+(hudBoxes[zone*4+3]+dy)*u+6);
+    }
+    /** Save, Cancel, Reset: a row in the middle of the screen (view units / scale), clear of the corners. */
+    private RectF hudButton(int i) {
+        float w=getWidth()/scale,h=getHeight()/scale,bw=118,bh=34,gap=10,left=w/2-(3*bw+2*gap)/2,top=h*0.42f;
+        return new RectF(left+i*(bw+gap),top,left+i*(bw+gap)+bw,top+bh);
+    }
+    private void drawHudEditor(Canvas canvas) {
+        float width=line.getStrokeWidth();
+        for(int z=0;z<6;z++){RectF r=hudZoneRect(z);if(r==null)continue;
+            RectF s=new RectF(r.left/scale,r.top/scale,r.right/scale,r.bottom/scale);
+            fill.setColor(z==hudZone?0x33FF9A32:0x1AFF9A32);canvas.drawRoundRect(s,8,8,fill);
+            line.setColor(ACCENT);line.setStrokeWidth(z==hudZone?2.4f:1.6f);
+            if(z!=hudZone)line.setPathEffect(new android.graphics.DashPathEffect(new float[]{8,6},0));
+            canvas.drawRoundRect(s,8,8,line);line.setPathEffect(null);}
+        String[] labels={tr("Guardar"),tr("Cancelar"),tr("Restablecer")};
+        for(int i=0;i<3;i++){RectF b=hudButton(i);
+            fill.setColor(0xFF060604);canvas.drawRoundRect(b,6,6,fill);
+            line.setStrokeWidth(1.6f);line.setColor(0xFF888888);canvas.drawRoundRect(new RectF(b.left+.8f,b.top+.8f,b.right-.8f,b.bottom-.8f),6,6,line);
+            panelText(canvas,labels[i],b.centerX(),b.centerY(),16,0xFFFCFCFC,Paint.Align.CENTER);}
+        line.setStrokeWidth(width);
+    }
+    private float hudFreeX,hudFreeY;   // the dragged zone's move before snapping
+    private boolean hudTouch(MotionEvent e) {
+        int action=e.getActionMasked();float x=e.getX(),y=e.getY();
+        if(action==MotionEvent.ACTION_DOWN){
+            for(int i=0;i<3;i++)if(hudButton(i).contains(x/scale,y/scale)){
+                if(i==2){java.util.Arrays.fill(hudOffsets,0);hudEditor.moved(hudOffsets);invalidate();return true;}
+                hudEditing=false;hudZone=-1;hudEditor.done(i==0);invalidate();return true;
+            }
+            hudZone=-1;
+            for(int z=0;z<6;z++){RectF r=hudZoneRect(z);if(r!=null&&r.contains(x,y)){hudZone=z;break;}}
+            if(hudZone>=0){hudFreeX=hudOffsets[hudZone*2];hudFreeY=hudOffsets[hudZone*2+1];}
+            hudLastX=x;hudLastY=y;invalidate();return true;
+        }
+        if(action==MotionEvent.ACTION_MOVE&&hudZone>=0){
+            float u=hudUnit();
+            hudFreeX+=(x-hudLastX)/u;hudFreeY+=(y-hudLastY)/u;hudLastX=x;hudLastY=y;
+            hudOffsets[hudZone*2]=hudFreeX;hudOffsets[hudZone*2+1]=hudFreeY;
+            // The zone's nearer edges snap to the editor grid, as the buttons' centres do.
+            RectF g=hudZoneRect(hudZone);
+            if(g!=null){
+                float w=getWidth()/scale,h=getHeight()/scale;
+                float ex=(g.centerX()<getWidth()/2f?g.left+6:g.right-6)/scale,ey=(g.centerY()<getHeight()/2f?g.top+6:g.bottom-6)/scale;
+                hudOffsets[hudZone*2]+=(snap(ex,w)-ex)*scale/u;hudOffsets[hudZone*2+1]+=(snap(ey,h)-ey)*scale/u;
+            }
+            // A zone may go past the edge, but a quarter of it, at least 48 px, stays on screen to grab again.
+            RectF r=hudZoneRect(hudZone);
+            if(r!=null){
+                float keepX=Math.max(48,r.width()/4),keepY=Math.max(48,r.height()/4);
+                if(r.right<keepX)hudOffsets[hudZone*2]+=(keepX-r.right)/u;else if(r.left>getWidth()-keepX)hudOffsets[hudZone*2]-=(r.left-getWidth()+keepX)/u;
+                if(r.bottom<keepY)hudOffsets[hudZone*2+1]+=(keepY-r.bottom)/u;else if(r.top>getHeight()-keepY)hudOffsets[hudZone*2+1]-=(r.top-getHeight()+keepY)/u;
+            }
+            hudEditor.moved(hudOffsets);invalidate();return true;
+        }
+        if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){hudZone=-1;invalidate();}
+        return true;
+    }
+    void startEditing() { releaseAll();editing=true;selected=null;invalidate(); }
+
+    // For the options menu: the driving style and the named layouts of the current mode.
+    String style() { return style; }
+    void setStyle(String value) { style=value;layouts.edit().putString("style",style).apply();layoutControls(); }
+    boolean isRacing() { return racing; }
+    /** Saves the current layout under a name (and as the current one); false when it cannot. */
+    boolean saveNamedLayout(String value) {
+        try {
+            JSONObject data=new JSONObject();data.put("style",style);
+            for(Control c:controls) {JSONObject item=new JSONObject();
+                item.put("x",c.area.centerX()/(getWidth()/scale));item.put("y",c.area.centerY()/(getHeight()/scale));
+                item.put("ex",toEdge(c.area.centerX(),getWidth()/scale));item.put("ey",toEdge(c.area.centerY(),getHeight()/scale));
+                item.put("size",c.area.width()/c.original.width());item.put("hidden",c.hidden);data.put(c.id,item);}
+            layouts.edit().putString("preset."+(racing?"race.":"menu.")+value,data.toString()).apply();
+            saveLayout();return true;
+        }catch(org.json.JSONException exception) {return false;}
+    }
+    ArrayList<String> layoutNames() {
         String prefix="preset."+(racing?"race.":"menu.");ArrayList<String> names=new ArrayList<>();
         for(String key:layouts.getAll().keySet())if(key.startsWith(prefix))names.add(key.substring(prefix.length()));
-        java.util.Collections.sort(names);
-        if(names.isEmpty()) {Toast.makeText(getContext(),tr("Todavía no hay layouts guardados para este modo"),Toast.LENGTH_SHORT).show();return;}
-        new GameDialog(getContext()).setTitle(tr("Cargar layout")).setItems(names.toArray(new String[0]),(dialog,which)->{
-            try {
-                JSONObject data=new JSONObject(layouts.getString(prefix+names.get(which),"{}"));
-                style=data.getString("style");SharedPreferences.Editor save=layouts.edit().putString("style",style);
-                java.util.Iterator<String> ids=data.keys();while(ids.hasNext()) {String id=ids.next();if(id.equals("style"))continue;
-                    JSONObject item=data.getJSONObject(id);save.putFloat(id+".x",(float)item.getDouble("x"))
-                            .putFloat(id+".y",(float)item.getDouble("y")).putFloat(id+".size",(float)item.getDouble("size"));
-                    if(item.has("ex"))save.putFloat(id+".ex",(float)item.getDouble("ex")).putFloat(id+".ey",(float)item.getDouble("ey"));
-                    else save.remove(id+".ex").remove(id+".ey");
-                    save.putBoolean(id+".hidden",item.optBoolean("hidden",false));}
-                save.apply();layoutControls();
-            }catch(org.json.JSONException exception) {Toast.makeText(getContext(),tr("No se pudo cargar el layout"),Toast.LENGTH_SHORT).show();}
-        }).setNegativeButton(tr("Cancelar"),null).show();
+        java.util.Collections.sort(names);return names;
+    }
+    boolean loadNamedLayout(String name) {
+        try {
+            JSONObject data=new JSONObject(layouts.getString("preset."+(racing?"race.":"menu.")+name,"{}"));
+            style=data.getString("style");SharedPreferences.Editor save=layouts.edit().putString("style",style);
+            java.util.Iterator<String> ids=data.keys();while(ids.hasNext()) {String id=ids.next();if(id.equals("style"))continue;
+                JSONObject item=data.getJSONObject(id);save.putFloat(id+".x",(float)item.getDouble("x"))
+                        .putFloat(id+".y",(float)item.getDouble("y")).putFloat(id+".size",(float)item.getDouble("size"));
+                if(item.has("ex"))save.putFloat(id+".ex",(float)item.getDouble("ex")).putFloat(id+".ey",(float)item.getDouble("ey"));
+                else save.remove(id+".ex").remove(id+".ey");
+                save.putBoolean(id+".hidden",item.optBoolean("hidden",false));}
+            save.apply();layoutControls();return true;
+        }catch(org.json.JSONException exception) {return false;}
     }
 
     // ---- Input -------------------------------------------------------------------------------------------
@@ -553,10 +859,10 @@ final class RacingControlsView extends View {
     private Control hit(float x,float y) {
         x/=scale;y/=scale;Control best=null;double bestDistance=Double.MAX_VALUE;
         for(Control c:controls) {
-            if(c.hidden&&!editing)continue;
+            if(c.hidden&&!editing||gearsOff(c))continue;
             float cx=c.area.centerX(),cy=c.area.centerY();
             double d;
-            if(c.shape==PEDAL) {
+            if(c.shape==PEDAL||c.shape==SHIFTER) {
                 if(Math.abs(x-cx)>c.area.width()*.56f||Math.abs(y-cy)>c.area.height()*.56f)continue;
                 d=Math.hypot((x-cx)/c.area.width(),(y-cy)/c.area.height());
             } else {
@@ -570,10 +876,12 @@ final class RacingControlsView extends View {
     private void hold(Control c) {
         if(c==null||++c.held!=1)return;
         if(c.scan>=0)keys.set(c.scan,true);
+        else if(c.scan==GEARS)keys.set(c.gearKey,true);
         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
     }
     private void release(Control c) { if(c!=null && --c.held==0) {
         if(c.scan>=0)keys.set(c.scan,false);
+        else if(c.scan==GEARS)keys.set(c.gearKey,false);
         else if(c.scan==STICK) {c.steering=0;keys.set(0xcb,false);keys.set(0xcd,false);}
     } }
     private void steer(Control c,float x) {
@@ -640,9 +948,12 @@ final class RacingControlsView extends View {
     private void releaseFingers() { for(Control c:fingers.values()) release(c); fingers.clear(); nitroFingers.clear(); updateNitroKey(); pointerRelease(); invalidate(); }
     void releaseAll() { releaseFingers(); dropNitro(); }
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if(hudEditing)return hudTouch(e);
         if(editing)return editTouch(e);
         int action=e.getActionMasked(),index=e.getActionIndex(),id=e.getPointerId(index);
         if(hiddenByGamepad) {
+            // Playing on the pad, a tap on the minimap still opens the map and leaves the controls hidden.
+            if((action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_POINTER_DOWN)&&onMinimap(e.getX(index),e.getY(index))){tapKey(MAP_SCAN);return true;}
             if(action==MotionEvent.ACTION_DOWN){hiddenByGamepad=false;invalidate();}
             return true;
         }
@@ -656,7 +967,9 @@ final class RacingControlsView extends View {
         if(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_POINTER_DOWN) {
             Control c=hit(e.getX(index),e.getY(index));if(c!=null&&c.scan==STICK&&c.held>0)c=null;
             if(isNitro(c)){toggleNitro(c);release(fingers.put(id,null));invalidate();return true;}
+            if(c==null&&onMinimap(e.getX(index),e.getY(index))){tapKey(MAP_SCAN);release(fingers.put(id,null));return true;}
             if(c==null&&pointerId<0&&hit(e.getX(index),e.getY(index))==null){pointerId=id;pointerTouch(e.getX(index),e.getY(index),0);}
+            if(c!=null&&c.scan==GEARS&&c.held==0)c.gearKey=e.getY(index)/scale<c.area.centerY()?SHIFT_UP:SHIFT_DOWN;
             release(fingers.put(id,c));hold(c);if(c!=null&&c.scan==STICK)steer(c,e.getX(index));
             setNitroFinger(id,inNosZone(c,e.getX(index),e.getY(index)));
         } else if(action==MotionEvent.ACTION_MOVE) {
@@ -683,7 +996,7 @@ final class RacingControlsView extends View {
             if(c!=null && c==hit(e.getX(index),e.getY(index))) {
                 if(c.scan==MODE) {racing=!racing;layoutControls();}
                 else if(c.scan==TEXT) {releaseAll();textInput.run();}
-                else if(c.scan==EDIT) {releaseAll();editing=true;selected=null;}
+                else if(c.scan==EDIT) {releaseAll();openOptions.run();}   // the menu; editing is one of its rows
                 performClick();
             }
             if(action==MotionEvent.ACTION_UP)releaseFingers();  // the last finger left

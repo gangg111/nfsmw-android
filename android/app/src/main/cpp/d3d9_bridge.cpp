@@ -16,8 +16,12 @@
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <unistd.h>
 #include <vector>
 
+#include "gamepad_input.h"
+bool guestDrivingControls();
+bool guestPostRaceMenu();
 extern "C" IDirect3D9* Direct3DCreate9(UINT sdk);
 extern "C" void dxvkAndroidSetWindow(ANativeWindow* window);
 extern "C" HWND dxvkAndroidGetWindowHandle();
@@ -34,6 +38,8 @@ enum class Kind:uint32_t {D3D9=1,Device=2,Texture=3,Cube=4,Surface=5,VertexBuffe
 // mirror: guest copy of a dynamic write-only buffer (d3d9_locks.inc lockBuffer).
 struct Object {IUnknown* native;Kind kind;uint32_t references=1;CompressedView compressed;uint32_t parent=0;uint32_t children=0;uint32_t mirror=0;};
 std::unordered_map<uint32_t,Object> objects;
+// Menu bar key icons among the textures (d3d9_pad_icons.inc): guest texture -> the key it shows.
+std::unordered_map<uint32_t,uint8_t> padIconTextures;
 // Ordinary Device methods dominate a frame. Retain its validated handle so
 // setters/draws do not repeat the registry hash lookup. Never cache QI/refcounts.
 uint32_t hotDeviceAddress=0;IUnknown* hotDeviceNative=nullptr;
@@ -77,6 +83,7 @@ uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch
 void retireGuestObject(uint32_t address){
     if(address==hotDeviceAddress){hotDeviceAddress=0;hotDeviceNative=nullptr;}
     auto found=objects.find(address);if(found==objects.end())return;
+    padIconTextures.erase(address);
     uint32_t table;std::memcpy(&table,pointer(address),4);
     if(found->second.mirror)freeGuest(found->second.mirror);
     freeGuest(table);freeGuest(address);addresses.erase(found->second.native);objects.erase(found);
@@ -119,7 +126,10 @@ D3DPRESENT_PARAMETERS presentation(uint32_t address){
     result.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);result.MultiSampleQuality=p[5];result.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);result.hDeviceWindow=dxvkAndroidGetWindowHandle();
     result.Windowed=p[8];result.EnableAutoDepthStencil=p[9];result.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);result.Flags=p[11];result.FullScreen_RefreshRateInHz=p[12];result.PresentationInterval=D3DPRESENT_INTERVAL_IMMEDIATE;return result;
 }
+struct ResourceLock;
+void padIconUpload(uint32_t address,uint32_t subresource,const ResourceLock& lock);
 #include "d3d9_locks.inc"
+#include "d3d9_pad_icons.inc"
 bool compressedFormat(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
 D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD usage,D3DRESOURCETYPE type){
     if(!compressedFormat(format)||(usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return format;
@@ -134,6 +144,7 @@ D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD us
 }
 void describeOriginal(uint32_t address,D3DSURFACE_DESC* desc){auto view=compressionView(address);if(view.texture&&desc)desc->Format=static_cast<D3DFORMAT>(view.texture->format);}
 }
+void setD3D9PadIconStyle(int style){padIconStyle=style;}
 void setD3D9Compatibility(bool cpuTextures,unsigned backBuffers){
     forceCpuTextures=cpuTextures;configuredBackBuffers=backBuffers<1?1u:backBuffers>3?3u:backBuffers;
 }
@@ -203,6 +214,69 @@ std::vector<D3DDISPLAYMODE> adapterModes(IDirect3D9* d3d,UINT adapter,D3DFORMAT 
 // lost and needing a reset, which the game handles as on Windows.
 std::atomic<bool> deviceResetPending{false};
 void requestD3D9Reset(){deviceResetPending=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Window shape changed: asking the game for a device reset");}
+// Redundant state filter (as in the NFSU2 port). The native effects (d3dx_native) set every state of a pass in
+// each BeginPass and CommitChanges, mostly to the value the device already holds. A shadow of the render,
+// sampler and texture stage states, the textures and the shaders, fed by the game's calls (dispatchGuestD3D9)
+// and the effects' (SET_D3D_STATE), lets both skip a call that would change nothing. Whatever changes device
+// state behind it (Reset, a state block Apply, a new device, a failed call) invalidates the whole shadow, and
+// while a state block records nothing is skipped or stored. Shader constants stay out. Render states DXVK
+// reads as commands (POINTSIZE and ADAPTIVETESS_X..W hacks) always pass. Guest thread only.
+// The flag file no_state_filter (/sdcard/nfsmw) keeps the shadow but skips nothing.
+namespace state_shadow {
+bool enabled(){static const bool on=access("/sdcard/nfsmw/no_state_filter",F_OK)!=0;return on;}
+uint32_t generation=1;bool recording=false;
+struct Value{uint64_t value;uint32_t gen;};
+Value renderState[256],samplerState[21][14],stageState[8][33],texture[21],vertexShader,pixelShader;
+int samplerIndex(unsigned long s){return s<16?int(s):s>=256&&s<=260?int(s-240):-1;}
+// true: the device already holds the value, the call can be skipped; otherwise the value is stored as set.
+bool same(Value& slot,uint64_t value){
+    if(recording)return false;
+    if(slot.gen==generation&&slot.value==value)return enabled();
+    slot={value,generation};return false;
+}
+}
+extern "C" {
+void nfs_shadow_invalidate(void){++state_shadow::generation;}
+void nfs_shadow_recording(int on){state_shadow::recording=on!=0;}
+int nfs_shadow_render_state(unsigned long state,unsigned long value){
+    if(state>=256||state==154||(state>=180&&state<=183))return 0;
+    return state_shadow::same(state_shadow::renderState[state],uint32_t(value));}
+int nfs_shadow_sampler_state(unsigned long sampler,unsigned long type,unsigned long value){
+    int s=state_shadow::samplerIndex(sampler);if(s<0||type<1||type>13)return 0;
+    return state_shadow::same(state_shadow::samplerState[s][type],uint32_t(value));}
+int nfs_shadow_stage_state(unsigned long stage,unsigned long type,unsigned long value){
+    if(stage>=8||type<1||type>32)return 0;
+    return state_shadow::same(state_shadow::stageState[stage][type],uint32_t(value));}
+int nfs_shadow_texture(unsigned long stage,const void* texture){
+    int s=state_shadow::samplerIndex(stage);if(s<0)return 0;
+    return state_shadow::same(state_shadow::texture[s],uint64_t(uintptr_t(texture)));}
+int nfs_shadow_vertex_shader(const void* shader){return state_shadow::same(state_shadow::vertexShader,uint64_t(uintptr_t(shader)));}
+int nfs_shadow_pixel_shader(const void* shader){return state_shadow::same(state_shadow::pixelShader,uint64_t(uintptr_t(shader)));}
+}
+// The game's own calls of the shadowed methods and of those that change state behind the shadow; true when
+// handled here (result in status), false to run the generated case.
+bool shadowGameCall(IDirect3DDevice9* device,uint32_t method,const uint32_t* args,uint32_t* argumentCount,HRESULT& status){
+    int skip;
+    switch(method){
+    case 16:nfs_shadow_invalidate();return false;                    // Reset
+    case 60:nfs_shadow_recording(1);return false;                    // BeginStateBlock
+    case 61:nfs_shadow_recording(0);return false;                    // EndStateBlock
+    case 57:*argumentCount=3;skip=nfs_shadow_render_state(args[1],args[2]);
+        status=skip?D3D_OK:device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(args[1]),static_cast<DWORD>(args[2]));break;
+    case 65:{*argumentCount=3;auto texture=nativeObject<IDirect3DBaseTexture9>(args[2]);skip=nfs_shadow_texture(args[1],texture);
+        status=skip?D3D_OK:device->SetTexture(static_cast<DWORD>(args[1]),texture);break;}
+    case 67:*argumentCount=4;skip=nfs_shadow_stage_state(args[1],args[2],args[3]);
+        status=skip?D3D_OK:device->SetTextureStageState(static_cast<DWORD>(args[1]),static_cast<D3DTEXTURESTAGESTATETYPE>(args[2]),static_cast<DWORD>(args[3]));break;
+    case 69:*argumentCount=4;skip=nfs_shadow_sampler_state(args[1],args[2],args[3]);
+        status=skip?D3D_OK:device->SetSamplerState(static_cast<DWORD>(args[1]),static_cast<D3DSAMPLERSTATETYPE>(args[2]),static_cast<DWORD>(args[3]));break;
+    case 92:{*argumentCount=2;auto shader=nativeObject<IDirect3DVertexShader9>(args[1]);skip=nfs_shadow_vertex_shader(shader);
+        status=skip?D3D_OK:device->SetVertexShader(shader);break;}
+    case 107:{*argumentCount=2;auto shader=nativeObject<IDirect3DPixelShader9>(args[1]);skip=nfs_shadow_pixel_shader(shader);
+        status=skip?D3D_OK:device->SetPixelShader(shader);break;}
+    default:return false;}
+    if(FAILED(status))nfs_shadow_invalidate();
+    return true;
+}
 #include "d3dx_bridge.inc"
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     if(token-fxMethodBase<0x10000u)return dispatchGuestD3DX(token,args,argumentCount);
@@ -260,7 +334,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         *argumentCount=3;IUnknown* result=nullptr;HRESULT status=object->QueryInterface(*static_cast<const GUID*>(pointer(args[1])),reinterpret_cast<void**>(&result));
         if(SUCCEEDED(status))write(args[2],wrap(result,found->second.kind));else write(args[2],0);return status;
     }
-    if(kind==1){
+    if(kind==1){nfs_shadow_invalidate();   // CreateDevice and the like: a new device starts from defaults
         auto d3d=static_cast<IDirect3D9*>(object);
         switch(method){
         case 3:*argumentCount=2;return D3DERR_NOTAVAILABLE;
@@ -304,7 +378,10 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         }
         }
     }
-    if(kind==2){auto device=static_cast<IDirect3DDevice9*>(object);switch(method){
+    if(kind==2){auto device=static_cast<IDirect3DDevice9*>(object);
+        if(method==41)padIconRefresh();   // BeginScene: menu key icons follow the pad and the screen
+        {HRESULT status;if(shadowGameCall(device,method,args,argumentCount,status))return status;}
+        switch(method){
         case 9:{*argumentCount=2;D3DDEVICE_CREATION_PARAMETERS p{};HRESULT status=device->GetCreationParameters(&p);if(SUCCEEDED(status)){write(args[1],p.AdapterOrdinal);write(args[1]+4,p.DeviceType);write(args[1]+8,0xf0000301);write(args[1]+12,p.BehaviorFlags);}return status;}
         case 13:{*argumentCount=3;auto p=presentation(args[1]);IDirect3DSwapChain9* result=nullptr;HRESULT status=device->CreateAdditionalSwapChain(&p,&result);write(args[2],SUCCEEDED(status)?wrap(result,Kind::SwapChain):0);return status;}
         case 16:{*argumentCount=2;auto p=presentation(args[1]);HRESULT status=D3DERR_DEVICELOST;
@@ -351,6 +428,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
         if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+    if(kind==11&&method==5)nfs_shadow_invalidate();   // a state block Apply: the device state changes behind the shadow
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
 }

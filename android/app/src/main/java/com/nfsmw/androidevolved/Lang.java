@@ -11,12 +11,13 @@ import java.util.Locale;
  * stored in the launcher preferences, which the :game process reads when it starts.
  */
 final class Lang {
-    static final String ES = "es", EN = "en", PT = "pt";
+    static final String ES = "es", EN = "en", PT = "pt", PL = "pl";
     /** {code, flag, name}, in the order of the picker. */
-    static final String[][] CHOICES = {{ES, "🇪🇸", "Español"}, {EN, "🇬🇧", "English"}, {PT, "🇧🇷", "Português"}};
+    static final String[][] CHOICES = {{ES, "🇪🇸", "Español"}, {EN, "🇬🇧", "English"}, {PT, "🇧🇷", "Português"}, {PL, "🇵🇱", "Polski"}};
     private static final String PREFS = "nfsmw_launcher", KEY = "launcher_language";
     private static String current;
     private static final HashMap<String, String[]> TEXTS = new HashMap<>();
+    private static final HashMap<String, String> POLISH = new HashMap<>();
 
     private Lang() {}
 
@@ -34,7 +35,7 @@ final class Lang {
         if (current.isEmpty()) {
             // Before the choice: follow the phone, Spanish otherwise.
             String phone = Locale.getDefault().getLanguage();
-            return phone.equals(EN) || phone.equals(PT) ? phone : ES;
+            return phone.equals(EN) || phone.equals(PT) || phone.equals(PL) ? phone : ES;
         }
         return current;
     }
@@ -54,9 +55,11 @@ final class Lang {
     static String t(Context context, String spanish, Object... args) {
         String text = spanish;
         String code = code(context);
-        if (!code.equals(ES)) {
+        if (code.equals(PL) && POLISH.containsKey(spanish)) text = POLISH.get(spanish);
+        else if (!code.equals(ES)) {
+            // Polish without a translation falls back to English.
             String[] translated = TEXTS.get(spanish);
-            if (translated != null) text = code.equals(EN) ? translated[0] : translated[1];
+            if (translated != null) text = code.equals(PT) ? translated[1] : translated[0];
         }
         return args.length == 0 ? text : String.format(Locale.ROOT, text, args);
     }
@@ -68,6 +71,7 @@ final class Lang {
     }
 
     private static void add(String es, String en, String pt) { TEXTS.put(es, new String[] {en, pt}); }
+    private static void pl(String es, String pl) { POLISH.put(es, pl); }
 
     static {
         // Language picker.
@@ -244,5 +248,285 @@ final class Lang {
         add("Todavía no hay layouts guardados para este modo", "No layouts saved for this mode yet", "Ainda não há layouts salvos para este modo");
         add("Cargar layout", "Load layout", "Carregar layout");
         add("No se pudo cargar el layout", "The layout could not be loaded", "Não foi possível carregar o layout");
+        add("Sí", "Yes", "Sim");
+        add("No", "No", "Não");
+        add("Atrás", "Back", "Voltar");
+        add("Clásico", "Classic", "Clássico");
+        add("Sensibilidad", "Sensitivity", "Sensibilidade");
+        add("Controles", "Controls", "Controles");
+        add("Editar controles", "Edit controls", "Editar controles");
+        add("Tamaño", "Size", "Tamanho");
+        add("Píxeles", "Pixels", "Pixels");
+        add("Visible", "Visible", "Visível");
+        add("Predeterminado", "Default", "Padrão");
+        add("Opciones", "Options", "Opções");
+        add("Idioma", "Language", "Idioma");
+        add("Restablecer", "Reset", "Restaurar");
+        add("Mover la interfaz del juego", "Move game HUD", "Mover a interface do jogo");
+        add("Gatillos adaptativos", "Adaptive triggers", "Gatilhos adaptativos");
+        add("Vibración de gatillos", "Trigger vibration", "Vibração dos gatilhos");
+        add("Vibración de empuñaduras", "Handle vibration", "Vibração das empunhaduras");
+        add("Intensidad de vibración", "Vibration strength", "Intensidade da vibração");
+        add("Mando + teléfono", "Controller + phone", "Controle + telefone");
+        add("Teléfono", "Phone", "Telefone");
+        add("Mando", "Controller", "Controle");
+        add("Automática", "Auto", "Automática");
+        add("Desactivada", "Off", "Desativada");
+        add("Vibración", "Vibration", "Vibração");
+        add("Restaurar valores predeterminados", "Restore defaults", "Restaurar padrões");
+        add("Pulsa en el mando el botón para: %s", "Press the controller button for: %s", "Pressione no controle o botão para: %s");
+        add("Cruceta derecha", "D-pad right", "Direcional para a direita");
+        add("Cruceta izquierda", "D-pad left", "Direcional para a esquerda");
+        add("Cruceta abajo", "D-pad down", "Direcional para baixo");
+        add("Cruceta arriba", "D-pad up", "Direcional para cima");
+        add("Triángulo", "Triangle", "Triângulo");
+        add("Cuadrado", "Square", "Quadrado");
+        add("Círculo", "Circle", "Círculo");
+        add("Cruz", "Cross", "Xis");
+        add("Ninguno", "None", "Nenhum");
+        add("Acción (carrera, tienda)", "Engage (race, shop)", "Ação (corrida, loja)");
+        add("Pausa", "Pause", "Pausa");
+        add("Lista negra", "Blacklist", "Lista negra");
+        add("Speedbreaker", "Speedbreaker", "Speedbreaker");
+        add("Leer SMS", "Read SMS", "Ler SMS");
+        add("Mapa del mundo", "World map", "Mapa do mundo");
+        add("Mirar atrás", "Look back", "Olhar para trás");
+        add("Nitro", "Nitrous", "Nitro");
+        add("Subir marcha", "Shift up", "Subir marcha");
+        add("Reducir marcha", "Shift down", "Reduzir marcha");
+        add("Cambiar cámara", "Change camera", "Mudar câmera");
+        add("Freno de mano", "Handbrake", "Freio de mão");
+        add("Freno / marcha atrás", "Brake / reverse", "Freio / ré");
+        add("Acelerar", "Gas", "Acelerar");
+        add("Botones del mando", "Controller buttons", "Botões do controle");
+        add("Escala de flujo", "Flow scale", "Escala de fluxo");
+        add("Modo rendimiento", "Performance mode", "Modo desempenho");
+        add("Falta Lossless.dll", "No Lossless.dll", "Falta Lossless.dll");
+        add("Generación de fotogramas", "Frame generation", "Geração de quadros");
+        add("Abajo a la derecha", "Bottom right", "Inferior direito");
+        add("Abajo a la izquierda", "Bottom left", "Inferior esquerdo");
+        add("Arriba a la derecha", "Top right", "Superior direito");
+        add("Esquina de la telemetría", "Telemetry corner", "Canto da telemetria");
+        add("En una línea", "One line", "Em uma linha");
+        add("Apilada", "Stacked", "Empilhada");
+        add("Disposición de la telemetría", "Telemetry layout", "Disposição da telemetria");
+        add("Completa", "Full", "Completa");
+        add("Temperaturas", "Temperatures", "Temperaturas");
+        add("Telemetría", "Telemetry", "Telemetria");
+        add("Apagado", "Off", "Desligado");
+        add("Automático", "Automatic", "Automático");
+        add("Turbo de GPU", "GPU turbo", "Turbo da GPU");
+    }
+
+    static {
+        // Polish.
+        pl("Elige el idioma del launcher", "Wybierz język launchera");
+        pl("Idioma del launcher", "Język launchera");
+        pl("Puedes cambiarlo después en Opciones.", "Możesz go później zmienić w Opcjach.");
+        pl("PC · recompilado de forma nativa para Android", "PC · natywnie przekompilowany na Androida");
+        pl("ARCHIVOS DEL JUEGO", "PLIKI GRY");
+        pl("JUGAR", "GRAJ");
+        pl("Permitir acceso a memoria interna/nfsmw", "Zezwól na dostęp do pamięci wewnętrznej/nfsmw");
+        pl("OPCIONES", "OPCJE");
+        pl("OCULTAR", "UKRYJ");
+        pl("MOSTRAR", "POKAŻ");
+        pl("Se aplican al pulsar JUGAR.", "Zostaną zastosowane po naciśnięciu GRAJ.");
+        pl("Carpetas del juego", "Foldery gry");
+        pl("Faltan carpetas: %s", "Brakuje folderów: %s");
+        pl(" · opcional", " · opcjonalny");
+        pl("Permite el acceso a archivos para leer memoria interna/nfsmw.", "Zezwól na dostęp do plików, aby odczytać pamięć wewnętrzną/nfsmw.");
+        pl("Memoria interna/nfsmw", "Pamięć wewnętrzna/nfsmw");
+        pl("Copia los archivos de tu juego en memoria interna/nfsmw.", "Skopiuj pliki swojej gry do pamięci wewnętrznej/nfsmw.");
+        pl("Copia los archivos de tu juego (Speed.exe y sus carpetas) dentro de:\n%s", "Skopiuj pliki swojej gry (Speed.exe i jego foldery) do:\n%s");
+        pl("Los archivos están en «%s»: mueve su contenido directamente a memoria interna/nfsmw.",
+                "Pliki są w „%s”: przenieś jego zawartość bezpośrednio do pamięci wewnętrznej/nfsmw.");
+        pl("Falta LANGUAGES/<idioma>.bin", "Brakuje LANGUAGES/<język>.bin");
+        pl("Driver Vulkan", "Sterownik Vulkan");
+        pl("Del sistema", "Systemowy");
+        pl("Probar driver", "Testuj sterownik");
+        pl("GPU y funciones Vulkan", "GPU i funkcje Vulkan");
+        pl("Idioma del juego", "Język gry");
+        pl("Servidor online", "Serwer online");
+        pl("No se encontraron idiomas en memoria interna/nfsmw/LANGUAGES.", "Nie znaleziono języków w pamięci wewnętrznej/nfsmw/LANGUAGES.");
+        pl("Aceptar", "OK");
+        pl("Cancelar", "Anuluj");
+        pl("Guardar", "Zapisz");
+        pl("Restaurar", "Przywróć");
+        pl("Volver", "Wstecz");
+        pl("Carrera LAN", "Wyścig LAN");
+        pl("Tu server.dll no es la versión con la que se preparó esta app, así que este teléfono no puede crear una carrera LAN. Sí puedes unirte a una que cree otro jugador. Para crearla, copia en la carpeta nfsmw el server.dll de la misma instalación de PC de donde sacaste speed.exe.",
+                "Twój server.dll to nie ta wersja, z którą przygotowano tę aplikację, więc ten telefon nie może założyć wyścigu LAN. Możesz dołączyć do wyścigu założonego przez innego gracza. Żeby go założyć, skopiuj do folderu nfsmw server.dll z tej samej instalacji na PC, z której pochodzi speed.exe.");
+        pl("Recomendado para tu Snapdragon: Turnip (Mesa) para Adreno 6xx/7xx si el driver del sistema va lento o con errores gráficos. PanVK no sirve para Adreno.",
+                "Zalecany dla Twojego Snapdragona: Turnip (Mesa) dla Adreno 6xx/7xx, jeśli sterownik systemowy działa wolno albo z błędami grafiki. PanVK nie działa na Adreno.");
+        pl("Recomendado: el driver del sistema. Turnip para esta Adreno es experimental.",
+                "Zalecany: sterownik systemowy. Turnip dla tego Adreno jest eksperymentalny.");
+        pl("Recomendado para tu GPU Mali: PanVK (Mesa) si el driver del sistema va lento o con errores gráficos. Turnip no sirve para Mali.",
+                "Zalecany dla Twojego GPU Mali: PanVK (Mesa), jeśli sterownik systemowy działa wolno albo z błędami grafiki. Turnip nie działa na Mali.");
+        pl("Recomendado: el driver del sistema. PanVK en Mali-G52/G72/G76 o más antiguas es experimental, y Turnip no sirve para Mali.",
+                "Zalecany: sterownik systemowy. PanVK na Mali-G52/G72/G76 i starszych jest eksperymentalny, a Turnip nie działa na Mali.");
+        pl("Recomendado: el driver del sistema. No hay un driver alternativo estable para PowerVR; Turnip y PanVK no funcionan en esta GPU.",
+                "Zalecany: sterownik systemowy. Dla PowerVR nie ma stabilnego zamiennika, a Turnip i PanVK nie działają na tym GPU.");
+        pl("Recomendado: el driver del sistema. Turnip y PanVK no funcionan en las GPU Xclipse de Samsung.",
+                "Zalecany: sterownik systemowy. Turnip i PanVK nie działają na GPU Xclipse Samsunga.");
+        pl("Recomendado: el driver del sistema.", "Zalecany: sterownik systemowy.");
+        pl("Este driver no es para tu GPU (%s): el juego probablemente no arrancará. Elige el driver del sistema o uno hecho para tu GPU.",
+                "Ten sterownik nie jest dla Twojego GPU (%s): gra najpewniej się nie uruchomi. Wybierz sterownik systemowy albo przeznaczony dla Twojego GPU.");
+        pl("Ajustes para tu teléfono", "Ustawienia dla Twojego telefonu");
+        pl("La GPU de este teléfono no llega a resolución nativa o al 75%: el juego va lento y el sonido se corta. ¿Usar resolución al 50%? Puedes cambiarlo después en Opciones.",
+                "GPU tego telefonu nie nadąża w rozdzielczości natywnej ani 75%: gra zwalnia, a dźwięk się rwie. Użyć rozdzielczości 50%? Możesz to później zmienić w Opcjach.");
+        pl("Usar ajustes ligeros", "Użyj lekkich ustawień");
+        pl("Jugar así", "Graj tak");
+        pl("Cerrar", "Zamknij");
+        pl("El modo online del juego (EA Nation) se conecta a este servidor de la comunidad en lugar de los servidores de EA, ya cerrados.",
+                "Tryb online gry (EA Nation) łączy się z tym serwerem społeczności zamiast z zamkniętymi już serwerami EA.");
+        pl("\"%s\" no es un nombre de servidor válido.", "„%s” to nieprawidłowa nazwa serwera.");
+        pl("Driver del sistema", "Sterownik systemowy");
+        pl("Importar ZIP", "Importuj ZIP");
+        pl("Eliminar seleccionado", "Usuń zaznaczony");
+        pl("No se pudo usar el driver: %s", "Nie udało się użyć sterownika: %s");
+        pl("error al iniciar Vulkan.", "błąd uruchamiania Vulkana.");
+        pl("Texturas BC: ", "Tekstury BC: ");
+        pl("en la GPU", "na GPU");
+        pl("se convierten en la CPU", "konwertowane na CPU");
+        pl("Tipos de vértice sin soporte: ", "Nieobsługiwane typy wierzchołków: ");
+        pl("Compatible con el juego.", "Zgodny z grą.");
+        pl("Faltan funciones: ", "Brakujące funkcje: ");
+        pl("Prueba del driver Vulkan", "Test sterownika Vulkan");
+        pl("Usar driver del sistema", "Użyj sterownika systemowego");
+        pl("Jugar igualmente", "Graj mimo to");
+        pl("Diagnóstico no válido: ", "Nieprawidłowa diagnostyka: ");
+        pl("La prueba se cerró o fue cancelada.", "Test został zamknięty albo anulowany.");
+        pl("Importando driver Vulkan…", "Importuję sterownik Vulkan…");
+        pl("Driver importado: %s. Usa Probar driver para comprobarlo.", "Zaimportowano sterownik: %s. Sprawdź go przyciskiem Testuj sterownik.");
+        pl("No se pudo importar el driver: ", "Nie udało się zaimportować sterownika: ");
+        pl("El juego se cerró", "Gra została zamknięta");
+        pl("Ahora no", "Nie teraz");
+        pl("No hay un navegador para abrir %s", "Brak przeglądarki do otwarcia %s");
+
+        pl("Resolución interna", "Rozdzielczość wewnętrzna");
+        pl("Nativa · máxima calidad", "Natywna · najlepsza jakość");
+        pl("75% · equilibrada", "75% · zrównoważona");
+        pl("50% · máximo rendimiento", "50% · największa wydajność");
+        pl("720p · adaptada a la pantalla", "720p · dopasowana do ekranu");
+        pl("480p · rendimiento", "480p · wydajność");
+        pl("360p · máximo rendimiento", "360p · największa wydajność");
+        pl("Límite de FPS", "Limit FPS");
+        pl("30 FPS · ahorra batería", "30 FPS · oszczędza baterię");
+        pl("Sin límite", "Bez limitu");
+        pl("Pantalla panorámica", "Panoramiczny ekran");
+        pl("HUD proporcional", "Proporcjonalny HUD");
+        pl("HUD original estirado", "Oryginalny rozciągnięty HUD");
+        pl("Minimapa", "Minimapa");
+        pl("Arriba a la izquierda", "Lewy górny róg");
+        pl("Abajo a la izquierda (original)", "Lewy dolny róg (oryginał)");
+        pl("Sincronía CPU/GPU", "Synchronizacja CPU/GPU");
+        pl("Rendimiento · CPU y GPU en paralelo", "Wydajność · CPU i GPU równolegle");
+        pl("Baja latencia · menos FPS", "Niskie opóźnienie · mniej FPS");
+        pl("Texturas comprimidas", "Tekstury skompresowane");
+        pl("Automático · GPU si las soporta", "Automatycznie · GPU, jeśli je obsługuje");
+        pl("Convertir en CPU · compatibilidad", "Konwersja na CPU · zgodność");
+        pl("Mando Bluetooth/USB", "Pad Bluetooth/USB");
+        pl("Como teclado · compatible", "Jako klawiatura · zgodny");
+        pl("Joystick DirectInput · analógico, experimental", "Joystick DirectInput · analogowy, eksperymentalny");
+
+        pl("Este dispositivo no dispone de acelerómetro", "To urządzenie nie ma akcelerometru");
+        pl("Girar inclinando el celular", "Skręcaj, przechylając telefon");
+        pl("Invertir dirección", "Odwróć kierunek");
+        pl("Sensibilidad: %s×", "Czułość: %s×");
+        pl("Conducción por inclinación", "Sterowanie przechyleniem");
+        pl("Aplicar y calibrar", "Zastosuj i skalibruj");
+        pl("Nombre, correo o contraseña", "Nazwa, e-mail albo hasło");
+        pl("Reemplazar el nombre actual", "Zastąp obecną nazwę");
+        pl("Escribir en el juego", "Pisz w grze");
+        pl("Escribir", "Pisz");
+        pl("Hasta 40 caracteres: letras sin tildes, números y . , - _ @ + ! # $ % & * ( ) = ? / ; :",
+                "Do 40 znaków: litery bez polskich znaków, cyfry oraz . , - _ @ + ! # $ % & * ( ) = ? / ; :");
+        pl("Permite acceso a archivos para leer la carpeta nfsmw de la memoria interna",
+                "Zezwól na dostęp do plików, aby odczytać folder nfsmw w pamięci wewnętrznej");
+        pl("Controles del juego", "Sterowanie gry");
+        pl("RESTABLECER", "DOMYŚLNE");
+        pl("GUARDAR", "ZAPISZ");
+        pl("CANCELAR", "ANULUJ");
+        pl("Opciones de controles", "Opcje sterowania");
+        pl("Guardar layout con nombre", "Zapisz układ pod nazwą");
+        pl("Cargar layout personalizado", "Wczytaj własny układ");
+        pl("Estilo de conducción", "Styl sterowania");
+        pl("Nombre del layout", "Nazwa układu");
+        pl("Guardar diseño de conducción", "Zapisz układ do jazdy");
+        pl("Guardar diseño de menú", "Zapisz układ do menu");
+        pl("Escribe un nombre", "Wpisz nazwę");
+        pl("Layout guardado: %s", "Zapisano układ: %s");
+        pl("No se pudo guardar el layout", "Nie udało się zapisać układu");
+        pl("Todavía no hay layouts guardados para este modo", "Nie ma jeszcze zapisanych układów dla tego trybu");
+        pl("Cargar layout", "Wczytaj układ");
+        pl("No se pudo cargar el layout", "Nie udało się wczytać układu");
+        pl("Sí", "Tak");
+        pl("No", "Nie");
+        pl("Atrás", "Powrót");
+        pl("Clásico", "Klasyczny");
+        pl("Sensibilidad", "Czułość");
+        pl("Controles", "Sterowanie");
+        pl("Editar controles", "Edytuj sterowanie");
+        pl("Tamaño", "Rozmiar");
+        pl("Píxeles", "Piksele");
+        pl("Visible", "Widoczny");
+        pl("Predeterminado", "Domyślne");
+        pl("Opciones", "Opcje");
+        pl("Idioma", "Język");
+        pl("Restablecer", "Przywróć");
+        pl("Mover la interfaz del juego", "Przesuń interfejs gry");
+        pl("Gatillos adaptativos", "Adaptacyjne spusty");
+        pl("Vibración de gatillos", "Wibracje spustów");
+        pl("Vibración de empuñaduras", "Wibracje rączek");
+        pl("Intensidad de vibración", "Siła wibracji");
+        pl("Mando + teléfono", "Kontroler + telefon");
+        pl("Teléfono", "Telefon");
+        pl("Mando", "Kontroler");
+        pl("Automática", "Automatycznie");
+        pl("Desactivada", "Wyłączone");
+        pl("Vibración", "Wibracje");
+        pl("Restaurar valores predeterminados", "Przywróć domyślne");
+        pl("Pulsa en el mando el botón para: %s", "Naciśnij na padzie przycisk dla: %s");
+        pl("Cruceta derecha", "Krzyżak w prawo");
+        pl("Cruceta izquierda", "Krzyżak w lewo");
+        pl("Cruceta abajo", "Krzyżak w dół");
+        pl("Cruceta arriba", "Krzyżak w górę");
+        pl("Triángulo", "Trójkąt");
+        pl("Cuadrado", "Kwadrat");
+        pl("Círculo", "Kółko");
+        pl("Cruz", "Krzyżyk");
+        pl("Ninguno", "Brak");
+        pl("Acción (carrera, tienda)", "Akcja (wyścig, sklep)");
+        pl("Pausa", "Pauza");
+        pl("Lista negra", "Czarna lista");
+        pl("Speedbreaker", "Speedbreaker");
+        pl("Leer SMS", "Czytaj SMS");
+        pl("Mapa del mundo", "Mapa świata");
+        pl("Mirar atrás", "Widok wstecz");
+        pl("Nitro", "Nitro");
+        pl("Subir marcha", "Bieg wyżej");
+        pl("Reducir marcha", "Bieg niżej");
+        pl("Cambiar cámara", "Zmiana kamery");
+        pl("Freno de mano", "Hamulec ręczny");
+        pl("Freno / marcha atrás", "Hamulec / wsteczny");
+        pl("Acelerar", "Gaz");
+        pl("Botones del mando", "Przyciski pada");
+        pl("Escala de flujo", "Skala przepływu");
+        pl("Modo rendimiento", "Tryb wydajności");
+        pl("Falta Lossless.dll", "Brak Lossless.dll");
+        pl("Generación de fotogramas", "Generator klatek");
+        pl("Abajo a la derecha", "Prawy dolny");
+        pl("Abajo a la izquierda", "Lewy dolny");
+        pl("Arriba a la derecha", "Prawy górny");
+        pl("Esquina de la telemetría", "Róg telemetrii");
+        pl("En una línea", "Jedna linia");
+        pl("Apilada", "Kolumna");
+        pl("Disposición de la telemetría", "Układ telemetrii");
+        pl("Completa", "Pełna");
+        pl("Temperaturas", "Temperatury");
+        pl("Telemetría", "Telemetria");
+        pl("Apagado", "Wyłączone");
+        pl("Automático", "Automatyczne");
+        pl("Turbo de GPU", "Turbo GPU");
     }
 }

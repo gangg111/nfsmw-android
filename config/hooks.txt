@@ -20,6 +20,8 @@
 0x005A44D8  Frontend HUD center after original Y write
 0x006C9C5C  Mouse X and Y in the same virtual HUD coordinates
 0x005696C0  FEngHud::SetWideScreenMode entry: minimap vertical offset
+0x00582C75  kept FE geometry draw (edi = cache): the player's HUD layout moves its quads
+0x00582CD7  kept FE geometry draw, after its loop: the ring emptied outside 4:3 is given back
 # FixFOV (ThirteenAG's NFSMostWanted.WidescreenFix, Scaling = 1): Hor+ camera.
 0x006CF4F6  eView projection: per-view vertical scale instead of viewport H/W
 0x006CF56C  eView projection: horizontal constant (fdivr 1.0)
@@ -32,3 +34,8 @@
 0x0056BBE8  localized string lookup: found (low) return
 0x0056BBF1  localized string lookup: found (high) return
 0x0056BBF8  localized string lookup: not found return
+# Movies: a press skips the playing movie (widescreen.c, nfs_movie_skip_take on Android).
+0x00542C6E  movie update: after the decoder step (0x525F70), before the state read at +0x120
+# Menus: a tap on a scroll arrow becomes the pad's left or right, with the menu's sound (widescreen.c, nfs_fe_click on Android).
+0x005B0A69  front-end mouse message send: message, its package and the object on the stack
+0x006E99C0  race HUD set: its type on the stack (2, 5, 6 drag; 0 none)

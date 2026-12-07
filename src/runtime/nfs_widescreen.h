@@ -33,6 +33,16 @@ void nfs_widescreen_set_minimap_offset(float dy);
  * since the game re-sets 1/60 on mode changes. */
 void nfs_widescreen_set_frame_rate(unsigned fps);
 void nfs_widescreen_apply_frame_rate(void);
+/* The player's HUD layout (widescreen.c): each corner zone's move (dx, dy per zone, HUD units), and the
+ * zones' boxes as drawn (x0 y0 x1 y1 from the screen centre; x0 > x1 for an empty zone) with the name of
+ * the HUD package on screen ("" outside a race). */
+void nfs_hud_set_zone_offsets(const float* dxdy);
+/* out[28]: the four corner zones' boxes, the minimap's tap target (x0 > x1: none), then the top and bottom
+ * centre zones' boxes, from the HUD centre. dxdy: 12 floats (corners, then top and bottom centre). */
+void nfs_hud_layout(float* out,char* mode,unsigned size);
+/* A HUD package was on screen at the last Present (nonzero); in the world without one, a race intro
+ * (NIS) or a loading screen is playing. Game thread. */
+int nfs_hud_on_screen(void);
 
 #ifdef __cplusplus
 }

@@ -251,8 +251,13 @@ static bool acceptedGamepad(const AInputEvent* event){
     return std::find(gamepadDevices.begin(),gamepadDevices.end(),AInputEvent_getDeviceId(event))!=gamepadDevices.end();
 }
 static void setPadKey(unsigned scan,bool down){setGuestKey(scan,down);}
+// The launcher's gamepad mode. The game always has a DirectInput joystick (guest_input.inc), so it sends
+// force feedback; by default ("as keyboard") that joystick stays at rest and the pad reaches the game as the
+// keys it already uses, the joystick only carrying the rumble back. "DirectInput" hands it the real pad.
+static std::atomic<bool> padJoystickInput{false};
+static bool padKeyEmulation(){return !padJoystickInput.load()||!guestGamepadInUse();}
 static void publishPad(){
-    auto state=gamepad.padState();
+    GuestPadState state=padJoystickInput.load()?gamepad.padState():GuestPadState{};
     // Z: LT pushes it one way and RT the other, as DirectInput shows an Xbox pad.
     const float axes[6]={state.leftX,state.leftY,state.leftTrigger-state.rightTrigger,state.rightX,state.rightY,0.f};
     setGuestPad(axes,state.buttons,state.hatX,state.hatY);
@@ -280,14 +285,129 @@ static void notePadUse(const AInputEvent* event){
         if(AMotionEvent_getAxisValue(event,axis,0)>.3f){gamepadUsed=true;return;}
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGamepadUsed(JNIEnv*,jclass){return gamepadUsed.exchange(false)?JNI_TRUE:JNI_FALSE;}
+// The overlay driven by a pad: its Xbox/PS/Home button (BUTTON_MODE) always reaches the overlay (opens
+// or closes it); while the overlay is open the pad's d-pad, left stick, A and B drive it instead of the
+// game. GameActivity polls the held state every tick: 1 up, 2 down, 4 left, 8 right, 16 accept, 32 back,
+// 64 the guide button.
+static std::atomic<bool> padMenu{false};
+static std::atomic<uint32_t> padMenuKeys{0},padMenuAxes{0};
+static bool padMenuInput(const AInputEvent* event){
+    if(!acceptedGamepad(event))return false;
+    bool open=padMenu.load();
+    if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY){
+        int32_t code=AKeyEvent_getKeyCode(event),action=AKeyEvent_getAction(event);
+        uint32_t bit=0;
+        if(code==AKEYCODE_BUTTON_MODE)bit=64;
+        else if(open){
+            int button=GamepadInput::buttonFor(code);
+            switch(code){case AKEYCODE_DPAD_UP:bit=1;break;case AKEYCODE_DPAD_DOWN:bit=2;break;
+                case AKEYCODE_DPAD_LEFT:bit=4;break;case AKEYCODE_DPAD_RIGHT:bit=8;break;case AKEYCODE_BACK:bit=32;break;default:break;}
+            if(button==GamepadInput::A)bit=16;else if(button==GamepadInput::B)bit=32;
+        }
+        if(bit){if(action==AKEY_EVENT_ACTION_DOWN)padMenuKeys|=bit;else if(action==AKEY_EVENT_ACTION_UP)padMenuKeys&=~bit;return true;}
+        return open;
+    }
+    if(!open)return false;
+    if(AInputEvent_getSource(event)&AINPUT_SOURCE_CLASS_JOYSTICK){
+        float x=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_X,0),y=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_Y,0);
+        float hatX=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_X,0),hatY=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_Y,0);
+        uint32_t bits=0;
+        if(y<-.6f||hatY<-.5f)bits|=1;if(y>.6f||hatY>.5f)bits|=2;
+        if(x<-.6f||hatX<-.5f)bits|=4;if(x>.6f||hatX>.5f)bits|=8;
+        padMenuAxes=bits;
+    }
+    return true;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePadMenu(JNIEnv*,jclass,jboolean open){
+    bool now=open==JNI_TRUE;
+    if(padMenu.exchange(now)==now)return;
+    if(now)gamepadsRemoved=true;   // the input loop lets go of everything: nothing stays held in the game
+    else{padMenuKeys&=64u;padMenuAxes=0;}
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePadMenuState(JNIEnv*,jclass){return jint(padMenuKeys.load()|padMenuAxes.load());}
+// The overlay waits for a pad button to assign (GameActivity.capturePadButton): -2 not waiting, -1
+// waiting, else the GamepadInput::Button pressed. Pad input meanwhile goes to the capture, not the game.
+static std::atomic<int> padCapture{-2};
+static bool capturePad(const AInputEvent* event){
+    if(padCapture.load()==-2||!acceptedGamepad(event))return false;
+    int found=-1;
+    if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY){
+        if(AKeyEvent_getAction(event)==AKEY_EVENT_ACTION_DOWN&&AKeyEvent_getRepeatCount(event)==0)
+            found=GamepadInput::buttonFor(AKeyEvent_getKeyCode(event));
+    }else{
+        if(!(AInputEvent_getSource(event)&AINPUT_SOURCE_CLASS_JOYSTICK))return true;
+        auto axis=[&](int32_t which){return AMotionEvent_getAxisValue(event,which,0);};
+        float left=std::fmax(axis(AMOTION_EVENT_AXIS_LTRIGGER),axis(AMOTION_EVENT_AXIS_BRAKE));
+        float right=std::fmax(axis(AMOTION_EVENT_AXIS_RTRIGGER),axis(AMOTION_EVENT_AXIS_GAS));
+        if(left>.6f)found=GamepadInput::L2;else if(right>.6f)found=GamepadInput::R2;
+        // Most pads send the d-pad as the hat axes, not as keys.
+        float hatX=axis(AMOTION_EVENT_AXIS_HAT_X),hatY=axis(AMOTION_EVENT_AXIS_HAT_Y);
+        if(hatX<-.5f)found=GamepadInput::Left;else if(hatX>.5f)found=GamepadInput::Right;
+        else if(hatY<-.5f)found=GamepadInput::Up;else if(hatY>.5f)found=GamepadInput::Down;
+    }
+    if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
+    return true;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePadCapture(JNIEnv*,jclass,jboolean start){
+    padCapture=start==JNI_TRUE?-1:-2;padMenuKeys&=64u;padMenuAxes=0;   // the press that opened it is not held for the menu
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePadCaptured(JNIEnv*,jclass){int v=padCapture.load();return v>=0?v:-1;}
+// The overlay's driving buttons (GameActivity.PAD_ACTIONS order): a GamepadInput::Button per action, -1 none.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGamepadActions(JNIEnv* env,jclass,jintArray buttons){
+    jint values[GamepadInput::ActionCount];jsize count=std::min<jsize>(env->GetArrayLength(buttons),GamepadInput::ActionCount);
+    env->GetIntArrayRegion(buttons,0,count,values);
+    int mapped[GamepadInput::ActionCount];for(jsize i=0;i<count;++i)mapped[i]=int(values[i]);
+    GamepadInput::setActions(mapped,unsigned(count));
+}
+// A pad the app reads over USB itself (UsbPad.java): same path as an Android pad, capture included.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_UsbPad_nativeUsbPad(JNIEnv* env,jclass,jint buttons,jfloatArray values){
+    float axes[6]{};if(values&&env->GetArrayLength(values)>=6)env->GetFloatArrayRegion(values,0,6,axes);
+    static uint32_t held=0;uint32_t pressed=uint32_t(buttons)&~held;held=uint32_t(buttons);
+    if(padCapture.load()!=-2){
+        int found=-1;
+        for(unsigned b=0;b<GamepadInput::ButtonCount&&found<0;++b)if(pressed>>b&1u)found=int(b);
+        if(found<0&&axes[4]>.6f)found=GamepadInput::L2;else if(found<0&&axes[5]>.6f)found=GamepadInput::R2;
+        if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
+        return;
+    }
+    // A press while a movie plays skips it; that button stays away from the game until it is let go.
+    static uint32_t skipped=0;skipped&=held;
+    if(pressed&&requestGuestMovieSkip())skipped|=pressed;
+    buttons=jint(held&~skipped);
+    if(pressed||std::fabs(axes[0])>.5f||std::fabs(axes[1])>.5f||axes[4]>.3f||axes[5]>.3f)gamepadUsed=true;
+    gamepad.setKeyEmulation(padKeyEmulation());gamepad.setPostRace(guestPostRaceMenu());gamepad.setIntro(guestRaceIntro());
+    {std::lock_guard<std::mutex> lock(gamepadDevicesMutex);gamepad.raw(uint32_t(buttons),axes,guestDrivingControls(),setPadKey);}
+    publishPad();
+}
+// The game HUD editor: the zones' boxes and the minimap's tap target (out[28], NaN for none) and the
+// HUD package on screen.
+extern "C" JNIEXPORT jstring JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeHudLayout(JNIEnv* env,jclass,jfloatArray out){
+    float values[28];char mode[64];nfs_hud_layout(values,mode,sizeof mode);
+    for(int z=0;z<7;++z)if(values[z*4]>values[z*4+2])for(int k=0;k<4;++k)values[z*4+k]=std::nanf("");
+    env->SetFloatArrayRegion(out,0,std::min<jsize>(28,env->GetArrayLength(out)),values);return env->NewStringUTF(mode);}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeSetHudOffsets(JNIEnv* env,jclass,jfloatArray values){
+    float dxdy[12]={};jsize n=std::min<jsize>(12,env->GetArrayLength(values));if(n>0)env->GetFloatArrayRegion(values,0,n,dxdy);nfs_hud_set_zone_offsets(dxdy);}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeCarState(JNIEnv* env,jclass,jfloatArray values){
+    float state[6];guestCarState(state);
+    if(values&&env->GetArrayLength(values)>=6)env->SetFloatArrayRegion(values,0,6,state);
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeManualGears(JNIEnv*,jclass){return guestManualGears();}
 static int32_t onInput(android_app*,AInputEvent* event){
     int32_t type=AInputEvent_getType(event);
-    gamepad.setKeyEmulation(!guestGamepadInUse());
+    if((type==AINPUT_EVENT_TYPE_KEY||type==AINPUT_EVENT_TYPE_MOTION)&&capturePad(event))return 1;
+    if((type==AINPUT_EVENT_TYPE_KEY||type==AINPUT_EVENT_TYPE_MOTION)&&padMenuInput(event))return 1;
+    gamepad.setKeyEmulation(padKeyEmulation());gamepad.setPostRace(guestPostRaceMenu());gamepad.setIntro(guestRaceIntro());
     if(type==AINPUT_EVENT_TYPE_MOTION){
         if(!acceptedGamepad(event))return 0;
         bool handled=gamepad.motion(event,guestDrivingControls(),setPadKey);if(handled){notePadUse(event);publishPad();}return handled?1:0;
     }
     if(type!=AINPUT_EVENT_TYPE_KEY)return 0;
+    // While a movie plays, the first press of any pad or keyboard key skips it and stays out of the game.
+    if(AKeyEvent_getAction(event)==AKEY_EVENT_ACTION_DOWN&&AKeyEvent_getRepeatCount(event)==0){
+        int32_t code=AKeyEvent_getKeyCode(event);
+        if(code!=AKEYCODE_VOLUME_UP&&code!=AKEYCODE_VOLUME_DOWN&&code!=AKEYCODE_VOLUME_MUTE&&code!=AKEYCODE_BUTTON_MODE&&
+           code!=AKEYCODE_HOME&&code!=AKEYCODE_APP_SWITCH&&code!=AKEYCODE_POWER&&requestGuestMovieSkip())return 1;
+    }
     // Any key of an accepted pad, whatever source it reports (pads in keyboard
     // mode send KEYBOARD); keys it does not map fall through to the table below.
     if(acceptedGamepad(event)&&gamepad.key(event,guestDrivingControls(),setPadKey)){notePadUse(event);publishPad();return 1;}
@@ -314,6 +434,26 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nat
     setGuestKey(unsigned(scan),down==JNI_TRUE);
     __android_log_print(ANDROID_LOG_INFO,"NFSMW","Android touch DIK=%02x down=%d",unsigned(scan),int(down));
 }
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGpuTurbo(JNIEnv*,jclass,jboolean automatic){setGuestGpuTurbo(automatic==JNI_TRUE);}
+// Frame generation (lsfg_bridge.cpp, libnfs_lsfg.so): the player's Lossless.dll is read before the
+// game makes its Vulkan device; the multiplier then changes from the overlay at any time.
+extern "C" bool nfsLsfgPrepare(const char* dllPath);
+extern "C" void nfsLsfgSetMultiplier(int multiplier,bool performance,int flowPercent);
+extern "C" uint32_t nfsLsfgShownFrames();
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeFrameGenerationShown(JNIEnv*,jclass){return jint(nfsLsfgShownFrames());}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeFrameGenerationPrepare(JNIEnv* env,jclass,jstring dll){
+    const char* path=env->GetStringUTFChars(dll,nullptr);if(!path)return JNI_FALSE;
+    bool ok=nfsLsfgPrepare(path);env->ReleaseStringUTFChars(dll,path);return ok?JNI_TRUE:JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeFrameGeneration(JNIEnv*,jclass,jint multiplier,jboolean performance,jint flowPercent){
+    nfsLsfgSetMultiplier(int(multiplier),performance==JNI_TRUE,int(flowPercent));
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePresentedFrames(JNIEnv*,jclass){return jint(guestPresentedFrames());}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeFrameIntervals(JNIEnv* env,jclass,jintArray out){
+    uint32_t values[256];unsigned count=guestFrameIntervals(values,std::min<unsigned>(256u,unsigned(env->GetArrayLength(out))));
+    env->SetIntArrayRegion(out,0,jsize(count),reinterpret_cast<const jint*>(values));return jint(count);}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeMovieSkip(JNIEnv*,jclass){return requestGuestMovieSkip()?JNI_TRUE:JNI_FALSE;}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeRaceIntro(JNIEnv*,jclass){return guestRaceIntro()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeDrivingControls(JNIEnv*,jclass){return guestDrivingControls()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTextFieldActive(JNIEnv*,jclass){return guestTextFieldActive()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jstring JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTakeNotice(JNIEnv* env,jclass){
@@ -349,6 +489,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nat
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeResolution(JNIEnv*,jclass,jint width,jint height){setGuestResolution(unsigned(width),unsigned(height));}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeFrameLimit(JNIEnv*,jclass,jint cap){setGuestFrameLimit(unsigned(cap));}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGamepadConnected(JNIEnv*,jclass,jboolean connected){setGuestPadConnected(connected==JNI_TRUE);}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGamepadJoystick(JNIEnv*,jclass,jboolean joystick){
+    padJoystickInput=joystick==JNI_TRUE;publishPad();}
+// The game's force feedback as motor levels: strong (low) in bits 8..15, weak (high) in 0..7, 0..255.
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeRumble(JNIEnv*,jclass){
+    float strong,weak;guestRumble(strong,weak);
+    return jint(std::lround(strong*255.f))<<8|jint(std::lround(weak*255.f));
+}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeGamepadDevices(JNIEnv* env,jclass,jintArray ids){
     std::vector<int32_t> devices;
     if(ids){jsize count=env->GetArrayLength(ids);devices.resize(size_t(count));if(count)env->GetIntArrayRegion(ids,0,count,devices.data());}
@@ -364,6 +511,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nat
     const char* text=env->GetStringUTFChars(host,nullptr);setGuestOnlineServer(text?text:"");env->ReleaseStringUTFChars(host,text);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeMinimapTop(JNIEnv*,jclass,jboolean top){nfs_widescreen_set_minimap_offset(top==JNI_TRUE?-230.0f:0.0f);}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePadIconStyle(JNIEnv*,jclass,jint style){setD3D9PadIconStyle(int(style));}
 static bool compatCpuTextures=false;static unsigned compatBackBuffers=2;
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeBackBuffers(JNIEnv*,jclass,jint count){
     compatBackBuffers=unsigned(count);setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
@@ -431,7 +579,7 @@ void android_main(android_app* app) {
         int id = ALooper_pollOnce(active ? (d3d9RequestsSurface()?16:0) : -1, nullptr, &events, reinterpret_cast<void**>(&source));
         if (id >= 0 && source) source->process(app, source);
         if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
-        gamepad.setKeyEmulation(!guestGamepadInUse());gamepad.refresh(guestDrivingControls(),setPadKey);
+        gamepad.setKeyEmulation(padKeyEmulation());gamepad.setPostRace(guestPostRaceMenu());gamepad.setIntro(guestRaceIntro());gamepad.refresh(guestDrivingControls(),setPadKey);
         if (app->destroyRequested) break;
         if(guestQuitRequested()&&!host.failed){host.failed=true;ANativeActivity_finish(app->activity);continue;}
         if (!host.resumed || !app->window || host.failed) continue;
