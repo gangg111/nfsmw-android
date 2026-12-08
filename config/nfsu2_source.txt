@@ -1,4 +1,4 @@
 # The Underground 2 port this build uses (DXVK for Android, lsfg-vk, adrenotools, shared runtime headers),
 # checked out next to this one as nfsu2-recompiled. The builder reads this file: repository, then commit.
 https://github.com/gangg111/nfsu2-android.git
-8eef0d5f1156a647e513c9903c13b9cf3f95af54
+0b62ea7c1ded0fd5f9a2a0bbd9c773e3e1a47c7e
