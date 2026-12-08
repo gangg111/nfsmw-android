@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <deque>
+#include <unordered_map>
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
 #endif
@@ -118,10 +119,40 @@ std::unique_ptr<GuestHeaps> heaps;
 // ring too late, and the mixer replayed stale data ("the sound loops"). The
 // same starvation made the Windows build stutter until native32 got a ticket
 // lock. Here every unlock hands the machine to the longest waiter.
+//
+// The render thread, when renderSpinWait is set, polls for its turn for up to 2 ms before
+// sleeping. The CPU governor sets a core's clock from how busy it is: in the U2 port the render
+// thread slept about a third of each frame waiting for the machine, so the 4.47 GHz core it ran on
+// stayed at 1.40 GHz while the thread needed 19-23 ms of CPU a frame (test 12, Galaxy Z Fold7).
+//
+// The render thread is told apart by its thread pointer (one register read), not a thread_local:
+// in this dlopen'ed library every thread_local read is a TLS descriptor call, and d3dDispatch, the
+// machine lock and every import's progress check asked (tlsdesc_resolver_dynamic was 1.1% of the
+// render thread in an MW race on a Galaxy A22). The first thread that calls d3dDispatch becomes the
+// render thread; MW has exactly one (one "Render thread waits" line per run).
+std::atomic<const void*> renderThreadPointer{nullptr};
+bool renderSpinWait=false;   // written once by the render thread before it publishes its pointer
+inline bool onRenderThread(){return __builtin_thread_pointer()==renderThreadPointer.load(std::memory_order_relaxed);}
+#ifdef NFS_DIAGNOSTICS
+// Sampling profile of the guest (diagnostic builds): a host thread reads, 1000 times a second, who
+// holds the machine, whether the render thread is inside the D3D bridge, and g_cur_func (the lifted
+// function running, restored after each call), and logs the hottest game functions every 10 s.
+// The lifted code is plain ARM code without symbols in the shipped library, so this is the way to
+// see which game functions the render thread's time goes to.
+namespace guest_sampler {
+std::atomic<int> holder{0};   // 0 nobody, 1 the render thread, 2 another guest thread
+std::atomic<int> where{0};    // the render thread: 0 lifted or runtime code, 1 D3D bridge, 2 Present
+void start();
+}
+#define GUEST_SAMPLER(statement) statement
+#else
+#define GUEST_SAMPLER(statement)
+#endif
 class MachineMutex {
     std::mutex m_;
     std::condition_variable cv_;
     uint64_t next_=0,serving_=0;
+    std::atomic<uint64_t> servingNow_{0};   // serving_, readable without m_ while spinning
     std::thread::id owner_{};
     unsigned depth_=0;
 public:
@@ -130,18 +161,23 @@ public:
         std::unique_lock<std::mutex> l(m_);
         if(owner_==me){++depth_;return;}
         const uint64_t ticket=next_++;
+        if(serving_!=ticket&&renderSpinWait&&onRenderThread()){
+            l.unlock();
+            auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+            for(unsigned spins=0;servingNow_.load(std::memory_order_acquire)!=ticket;++spins){
+#if defined(__aarch64__)
+                asm volatile("yield");
+#endif
+                if((spins&255u)==0&&std::chrono::steady_clock::now()>=until)break;
+            }
+            l.lock();
+        }
         cv_.wait(l,[&]{return serving_==ticket;});
         owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();
+        GUEST_SAMPLER(guest_sampler::holder.store(onRenderThread()?1:2,std::memory_order_relaxed));
     }
     // When the current owner got the machine; only the owner reads it.
     std::chrono::steady_clock::time_point acquired{};
-    bool try_lock(){
-        const auto me=std::this_thread::get_id();
-        std::lock_guard<std::mutex> l(m_);
-        if(owner_==me){++depth_;return true;}
-        if(next_!=serving_)return false;
-        ++next_;owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();return true;
-    }
     bool hasWaiters(){
         std::lock_guard<std::mutex> lock(m_);
         return next_>serving_+1; // the current owner already holds one ticket
@@ -150,13 +186,52 @@ public:
         {
             std::lock_guard<std::mutex> l(m_);
             if(--depth_)return;
-            owner_={};++serving_;
+            owner_={};++serving_;servingNow_.store(serving_,std::memory_order_release);
+            GUEST_SAMPLER(guest_sampler::holder.store(0,std::memory_order_relaxed));
             if(next_==serving_)return;          // nobody waiting
         }
         cv_.notify_all();
     }
 };
 MachineMutex machine;
+#ifdef NFS_DIAGNOSTICS
+void guest_sampler::start(){
+    static std::once_flag once;
+    std::call_once(once,[]{std::thread([]{
+        pthread_setname_np(pthread_self(),"nfs-sampler");
+        std::unordered_map<uint32_t,uint32_t> render,other;
+        uint32_t samples=0,idle=0,otherCount=0,lifted=0,bridge=0,present=0;
+        auto since=std::chrono::steady_clock::now();
+        auto top=[](const std::unordered_map<uint32_t,uint32_t>& counts,size_t n,uint32_t total){
+            std::vector<std::pair<uint32_t,uint32_t>> sorted(counts.begin(),counts.end());
+            std::sort(sorted.begin(),sorted.end(),[](auto& a,auto& b){return a.second>b.second;});
+            std::string text;char item[32];
+            for(size_t i=0;i<sorted.size()&&i<n;++i){
+                std::snprintf(item,sizeof item," %08x %.1f%%",sorted[i].first,100.0*sorted[i].second/(total?total:1));text+=item;}
+            return text;};
+        for(;;){
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            int holder=guest_sampler::holder.load(std::memory_order_relaxed);
+            uint32_t function=__atomic_load_n(&g_cur_func,__ATOMIC_RELAXED);
+            ++samples;
+            if(holder==0)++idle;
+            else if(holder==2){++otherCount;++other[function];}
+            else switch(guest_sampler::where.load(std::memory_order_relaxed)){
+                case 1:++bridge;break;
+                case 2:++present;break;
+                default:++lifted;++render[function];break;}
+            auto now=std::chrono::steady_clock::now();
+            if(now-since<std::chrono::seconds(10))continue;
+            auto pct=[&](uint32_t n){return 100.0*n/(samples?samples:1);};
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest profile: %u samples in %.1f s; machine free %.1f%%, other guest threads %.1f%%, render thread: game code %.1f%%, D3D bridge %.1f%%, Present %.1f%%",
+                samples,std::chrono::duration<double>(now-since).count(),pct(idle),pct(otherCount),pct(lifted),pct(bridge),pct(present));
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest profile render (share of its game code):%s",top(render,40,lifted).c_str());
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest profile other threads:%s",top(other,12,otherCount).c_str());
+            render.clear();other.clear();samples=idle=otherCount=lifted=bridge=present=0;since=now;
+        }
+    }).detach();});
+}
+#endif
 thread_local std::unique_lock<MachineMutex>* machineLease=nullptr;
 thread_local uint32_t guestThreadId=1;
 std::vector<Import> imports;
@@ -234,17 +309,27 @@ void startStallWatch(){
     }).detach();});
 }
 void checkGuestThreadCancellation();
+// A lifted loop reaches the hook once per RECOMP_YIELD_EVERY (65536) back edges, which in the U2
+// port's streaming and audio threads was 4-5 ms of work: their 500 us slice was never checked while
+// the render thread waited. The counter is a plain global (only the machine holder runs lifted
+// code), so another thread starts its countdown near the threshold and reaches the hook every 2048
+// back edges. The render thread keeps the full count.
+void shortenBackEdgeCountdown(){if(g_backedges<RECOMP_YIELD_EVERY-2048u&&!onRenderThread())g_backedges=RECOMP_YIELD_EVERY-2048u;}
 void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_point deadline={}) {
     if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
     {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
     State saved;saved.save();machineLease->unlock();
     if(deadline!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(deadline);
     else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
-    machineLease->lock();saved.load();checkGuestThreadCancellation();
+    machineLease->lock();saved.load();shortenBackEdgeCountdown();checkGuestThreadCancellation();
 }
 void pollGuestNetwork();
-thread_local bool renderThread=false;
-void checkGuestProgress() {
+void checkGuestProgressEvery(unsigned mask);
+void checkGuestProgress(){checkGuestProgressEvery(63u);}
+// Lifted loops call the hook once per 65536 back edges, so one more in 64 of those calls was 4M
+// back edges between clock reads. From a back edge the slice is checked on every call (as in U2).
+void checkGuestProgressBackEdge(){checkGuestProgressEvery(0u);}
+void checkGuestProgressEvery(unsigned mask) {
     checkGuestThreadCancellation();
     while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
     if(stopRequested.load())throw GuestStop("Guest execution cancelled");
@@ -260,12 +345,13 @@ void checkGuestProgress() {
     // turn, and with 500 us slices the Underground 2 render thread spent 56%
     // of its wall time waiting to get the machine back (Redmi Note 8).
     static unsigned checkpoints=0;
-    if((++checkpoints&63u)==0){
+    if((++checkpoints&mask)==0){
         auto now=std::chrono::steady_clock::now();
         if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-        auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
+        auto slice=onRenderThread()?std::chrono::microseconds(3000):std::chrono::microseconds(500);
         if(now-machine.acquired>=slice){pollGuestNetwork();if(machine.hasWaiters())yieldGuestMachine();}
     }
+    shortenBackEdgeCountdown();
     if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
 }
 constexpr uint32_t importBase = 0x7f000000u;
@@ -395,6 +481,7 @@ extern "C" struct D3dxNativeProfile{
     int enabled;
     unsigned long long deviceCalls,deviceNs,constantCalls,constantNs,preshaderRuns,preshaderNs,preshaderInstructions,setConstantsCalls,setConstantsNs;
     unsigned long long commits,emptyCommits,statesVisited,inputsScanned,constsScanned;
+    unsigned long long skippedCommits;   // the same layout as struct d3dx_native_profile in d3dx9_private.h
 } d3dx_native_profile;
 namespace bridge_profile {
 bool enabled(){static const bool on=access("/sdcard/nfsmw/bridge_profile",F_OK)==0;if(on)d3dx_native_profile.enabled=1;return on;}
@@ -422,12 +509,31 @@ void report(unsigned frames){
         fx.deviceNs/1e6/frames,double(fx.deviceCalls)/frames,fx.constantNs/1e6/frames,double(fx.constantCalls)/frames,
         fx.setConstantsNs/1e6/frames,double(fx.setConstantsCalls)/frames,fx.preshaderNs/1e6/frames,double(fx.preshaderRuns)/frames,
         double(fx.preshaderInstructions)/frames);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile d3dx commits: %.0f/frame, %.0f with no parameter change (returned at once)",
+        double(fx.commits)/frames,double(fx.skippedCommits)/frames);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge profile d3dx commits: %.0f/frame, %.0f with no device call or preshader; per frame %.0f pass states visited, %.0f inputs and %.0f constant sets scanned",
         double(fx.commits)/frames,double(fx.emptyCommits)/frames,double(fx.statesVisited)/frames,double(fx.inputsScanned)/frames,double(fx.constsScanned)/frames);
     d3dx_native_profile=D3dxNativeProfile{};d3dx_native_profile.enabled=1;
     for(auto& entry:entries)entry=Entry{};
     workNs=maxWorkNs=0;
 }
+#ifdef NFS_DIAGNOSTICS
+// Diagnostic builds, without the flag file: every call is counted per method and one in 64 is
+// timed (the sample the bridge total already takes), so the costly methods show at no real cost.
+Entry sampledEntries[8192];
+void reportSampled(unsigned frames){
+    std::vector<unsigned> order;uint64_t total=0;
+    for(unsigned i=0;i<8192;++i)if(sampledEntries[i].calls){order.push_back(i);total+=sampledEntries[i].ns;}
+    std::sort(order.begin(),order.end(),[](unsigned a,unsigned b){return sampledEntries[a].ns>sampledEntries[b].ns;});
+    std::string line;char item[96];
+    for(size_t rank=0;rank<order.size()&&rank<14;++rank){unsigned i=order[rank];const Entry& e=sampledEntries[i];
+        std::snprintf(item,sizeof item,"%s%s %u/%u %.2f ms %.0f calls",rank?"; ":"",i<4096?"d3d9":"d3dx",(i%4096)/256,i%256,
+            e.ns/1e6/frames,double(e.calls)/frames);
+        line+=item;}
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Bridge sample (per frame, kind/method, ~%.2f ms in all): %s",total/1e6/frames,line.c_str());
+    for(auto& entry:sampledEntries)entry=Entry{};
+}
+#endif
 }
 void d3dDispatch(){
     // The arguments are read in place on the guest stack (one bounds check)
@@ -439,12 +545,23 @@ void d3dDispatch(){
     const bool profiling=bridge_profile::enabled(),sampled=(++bridgeCalls&63u)==0;
     bool timed=profiling||sampled||token==0x7e002110u;
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
+    GUEST_SAMPLER(if(onRenderThread())guest_sampler::where.store(token==0x7e002110u?2:1,std::memory_order_relaxed));
     try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
+        GUEST_SAMPLER(guest_sampler::where.store(0,std::memory_order_relaxed));
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSMW","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
+    GUEST_SAMPLER(guest_sampler::where.store(0,std::memory_order_relaxed));
     if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;
         if(profiling){auto& entry=bridge_profile::entries[bridge_profile::index(token)];++entry.calls;
             entry.ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());}
-        if(token==0x7e002110u){bridgeTime+=spent;presentTime+=spent;}else if(sampled)bridgeTime+=spent*64;}
+        if(token==0x7e002110u){bridgeTime+=spent;presentTime+=spent;}else if(sampled)bridgeTime+=spent*64;
+#ifdef NFS_DIAGNOSTICS
+        if(sampled&&!profiling)bridge_profile::sampledEntries[bridge_profile::index(token)].ns+=
+            uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count())*64;
+#endif
+        }
+#ifdef NFS_DIAGNOSTICS
+    if(!profiling)++bridge_profile::sampledEntries[bridge_profile::index(token)].calls;
+#endif
     if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
         presentedFrames.fetch_add(1,std::memory_order_relaxed);
@@ -468,8 +585,14 @@ void d3dDispatch(){
                      long clock=readSys("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"),busy=readSys("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
                      int cpu=sched_getcpu();char path[80];std::snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",cpu);
                      long khz=cpu>=0?readSys(path):-1;
-                     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Frame spike: %.1f ms after the last (period %.1f); GPU %ld MHz %ld%%; render on CPU %d at %ld MHz%s",
-                         us/1e3,periodUs/1e3,clock>0?clock/1000000:-1,busy,cpu,khz>0?khz/1000:-1,spikesHeld?" (more spikes since the last line)":"");
+                     // The core's current ceiling (lowered by thermal limits) and Android's thermal status
+                     // (0 none .. 6 shutdown, AThermal API 30), to tell a hot phone from the governor's choice.
+                     std::snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq",cpu);
+                     long ceilingKhz=cpu>=0?readSys(path):-1;
+                     int status=androidThermalStatus();
+                     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Frame spike: %.1f ms after the last (period %.1f); GPU %ld MHz %ld%%; render on CPU %d at %ld MHz (ceiling %ld); thermal status %d%s",
+                         us/1e3,periodUs/1e3,clock>0?clock/1000000:-1,busy,cpu,khz>0?khz/1000:-1,ceilingKhz>0?ceilingKhz/1000:-1,status,
+                         spikesHeld?" (more spikes since the last line)":"");
                      // Per thread "CPU/waiting for a core" in ms over this frame, busiest first.
                      NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Frame spike threads: %s",schedStats.busiest(12).c_str());
                      lastSpikeLog=at;spikesHeld=0;
@@ -489,7 +612,14 @@ void d3dDispatch(){
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
-        renderThread=true;
+        // No spinning with only two fast cores: on a Galaxy A22 (Helio G80, 2+6) about 15% of the
+        // NFSU2 render thread's samples were that spin (simpleperf, U2 test 93); without it the
+        // windows under 55 FPS fell from 27% to 8% in a race (U2 test 94).
+        if(!renderThreadPointer.load(std::memory_order_relaxed)){CorePolicy policy=CorePolicy::none;performanceCores(&policy);
+            renderSpinWait=policy!=CorePolicy::mainThread;renderThreadPointer.store(__builtin_thread_pointer(),std::memory_order_release);
+            pthread_setname_np(pthread_self(),"nfs-render");stayOnFastestCores();
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Render thread waits for the machine by %s",renderSpinWait?"spinning up to 2 ms":"sleeping");
+            GUEST_SAMPLER(guest_sampler::start());}
         if(deadline>now)yieldGuestMachine(0,deadline);
         else if(machine.hasWaiters())yieldGuestMachine();
         frameBegan=std::chrono::steady_clock::now();
@@ -499,6 +629,10 @@ void d3dDispatch(){
             host_divergence::report();
 #endif
             if(profiling)bridge_profile::report(frames);
+#ifdef NFS_DIAGNOSTICS
+            else{static unsigned windows=0;static unsigned sampledFrames=0;sampledFrames+=frames;
+                if(++windows%5==0){bridge_profile::reportSampled(sampledFrames);sampledFrames=0;}}
+#endif
             auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
@@ -944,7 +1078,7 @@ std::string connectGuestRuntime(const char* executable) {
 #else
         bootDeadline=std::chrono::steady_clock::now()+std::chrono::minutes(5);
 #endif
-        recomp_yield_hook=checkGuestProgress;
+        recomp_yield_hook=checkGuestProgressBackEdge;
         memory=std::make_unique<GuestMemory>();
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());

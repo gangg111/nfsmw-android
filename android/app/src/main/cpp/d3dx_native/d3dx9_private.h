@@ -202,6 +202,10 @@ struct d3dx_const_param_eval_output
     unsigned int register_count;
     BOOL direct_copy;
     unsigned int element_count;
+#ifdef D3DX_NATIVE
+    /* param->top_level_param, kept here so the dirty check in set_constants skips a load. */
+    struct d3dx_top_level_parameter *top;
+#endif
 };
 
 struct d3dx_const_tab
@@ -316,12 +320,19 @@ static inline ULONG64 next_update_version(ULONG64 *version_counter)
 
 static inline BOOL is_top_level_param_dirty(struct d3dx_top_level_parameter *param, ULONG64 update_version)
 {
+#ifdef D3DX_NATIVE
+    /* set_dirty writes the version into every parameter sharing the data (and the pool joins a new one
+     * with the shared version), so the parameter's own copy is current: one load fewer than through
+     * shared_data on the ~50 000 checks a race frame makes in CommitChanges. */
+    return update_version < param->update_version;
+#else
     struct d3dx_shared_data *shared_data;
 
     if ((shared_data = param->shared_data))
         return update_version < shared_data->update_version;
     else
         return update_version < param->update_version;
+#endif
 }
 
 static inline BOOL is_param_dirty(struct d3dx_parameter *param, ULONG64 update_version)
@@ -363,6 +374,8 @@ struct d3dx_native_profile
      * pass states visited, const-table inputs scanned for dirtiness, constant
      * sets scanned in set_constants. */
     unsigned long long commits, empty_commits, states_visited, inputs_scanned, consts_scanned;
+    /* Commits returned at once: no parameter changed since the pass was applied. */
+    unsigned long long skipped_commits;
 };
 extern struct d3dx_native_profile d3dx_native_profile;
 unsigned long long d3dx_native_now_ns(void);

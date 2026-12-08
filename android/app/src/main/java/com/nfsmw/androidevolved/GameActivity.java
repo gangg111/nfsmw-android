@@ -50,6 +50,7 @@ public final class GameActivity extends NativeActivity {
     private boolean statusHidden = true;   // status messages go to logcat only, never on screen
     private Runnable statusHideTask;
     private static native void nativeKey(int scan, boolean down);
+    private static native void nativeWindowSize(int width, int height);
     private static native boolean nativeDrivingControls();
     private static native boolean nativeRaceIntro();
     private static native int nativeManualGears();
@@ -331,7 +332,6 @@ public final class GameActivity extends NativeActivity {
     private void showNotice(String title,String text){
         menu.ask(title+"\n\n"+text,new String[]{tr("Aceptar")},0,null);
     }
-    private static native void nativeTypeText(String value, boolean replace);
     private static native void nativeTypeChars(int[] codes);
     private static native void nativePointer(float x, float y, int phase);
     private static native void nativeLanguage(String language);
@@ -647,6 +647,12 @@ public final class GameActivity extends NativeActivity {
         super.onCreate(saved);
         // NativeActivity asks for adjustResize; the keyboard must slide over the game, not shrink it.
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        // The window's real size: NativeActivity's content rect leaves out the hidden navigation bar
+        // (Galaxy A22: 1542x630 of a 1542x720 surface), which stretched the picture vertically.
+        getWindow().getDecorView().addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left > 0 && bottom - top > 0 && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop))
+                nativeWindowSize(right - left, bottom - top);
+        });
         inputManager=(android.hardware.input.InputManager)getSystemService(INPUT_SERVICE);
         tiltSensors=(android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
         tiltSensor=tiltSensors==null?null:tiltSensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER);

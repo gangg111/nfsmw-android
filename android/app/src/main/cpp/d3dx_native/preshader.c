@@ -619,6 +619,9 @@ static HRESULT append_const_set(struct d3dx_const_tab *const_tab, struct d3dx_co
         const_tab->const_set_size = new_size;
     }
     const_tab->const_set[const_tab->const_set_count++] = *set;
+#ifdef D3DX_NATIVE
+    const_tab->const_set[const_tab->const_set_count - 1].top = set->param ? set->param->top_level_param : NULL;
+#endif
     return D3D_OK;
 }
 
@@ -714,6 +717,9 @@ static HRESULT merge_const_set_entries(struct d3dx_const_tab *const_tab,
                     if (table_type_from_param_type(param->type) == PRES_VT_COUNT)
                         return D3DERR_INVALIDCALL;
                     first_const->param = param;
+#ifdef D3DX_NATIVE
+                    first_const->top = param->top_level_param;
+#endif
                 }
                 first_const->register_count = get_reg_offset(current_table, current_start_offset)
                         - first_const->register_index;
@@ -1558,8 +1564,13 @@ static HRESULT set_constants_(struct d3dx_regstore *rs, struct d3dx_const_tab *c
         unsigned int *data;
         enum pres_value_type param_type;
 
+#ifdef D3DX_NATIVE
+        if (!(param && is_top_level_param_dirty(const_set->top, update_version)))
+            continue;
+#else
         if (!(param && is_param_dirty(param, update_version)))
             continue;
+#endif
 
         data = param->data;
         start_offset = get_offset_reg(table, const_set->register_index);
@@ -1626,7 +1637,11 @@ static HRESULT set_constants_(struct d3dx_regstore *rs, struct d3dx_const_tab *c
         struct d3dx_const_param_eval_output *const_set = &const_tab->const_set[const_idx];
 
         if (device_update_all || (const_set->param
+#ifdef D3DX_NATIVE
+                ? is_top_level_param_dirty(const_set->top, update_version) : pres_dirty))
+#else
                 ? is_param_dirty(const_set->param, update_version) : pres_dirty))
+#endif
         {
             enum pres_reg_tables table = const_set->table;
 
@@ -1854,18 +1869,29 @@ HRESULT d3dx_param_eval_set_shader_constants(ID3DXEffectStateManager *manager, s
     HRESULT hr;
     struct d3dx_preshader *pres = &peval->pres;
     struct d3dx_regstore *rs = &pres->regs;
-    ULONG64 new_update_version = next_update_version(peval->version_counter);
-    BOOL pres_dirty = FALSE;
+    ULONG64 new_update_version;
+    BOOL pres_dirty;
 
     TRACE("device %p, peval %p, param_type %u.\n", device, peval, peval->param_type);
 
-    if (is_const_tab_input_dirty(&pres->inputs, ULONG64_MAX))
+    pres_dirty = is_const_tab_input_dirty(&pres->inputs, ULONG64_MAX);
+#ifdef D3DX_NATIVE
+    /* CommitChanges reaches here for every shader of the pass, ~2400 times a frame in a
+     * Most Wanted race, and most shaders have no input changed since their last upload.
+     * Every constant set with a parameter has that parameter's top-level parameter among
+     * the shader inputs (get_constants_desc), and the sets without one come from the
+     * preshader, so with no input dirty there is nothing to copy or upload. Leaving the
+     * tables' versions as they are is the same as moving them on: no parameter is newer. */
+    if (!update_all && !pres_dirty && !is_const_tab_input_dirty(&peval->shader_inputs, ULONG64_MAX))
+        return D3D_OK;
+#endif
+    new_update_version = next_update_version(peval->version_counter);
+    if (pres_dirty)
     {
         set_constants(rs, &pres->inputs, new_update_version,
                 NULL, NULL, peval->param_type, FALSE, FALSE);
         if (FAILED(hr = execute_preshader(pres)))
             return hr;
-        pres_dirty = TRUE;
     }
 
     return set_constants(rs, &peval->shader_inputs, new_update_version,

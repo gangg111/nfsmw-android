@@ -122,6 +122,7 @@ void* guestThreadEntry(void* context){
     insideGuestThread=true;
     auto& thread=*static_cast<GuestThread*>(context);
     currentGuestThread=&thread;
+    {char name[16];std::snprintf(name,sizeof name,"nfs-guest-%u",thread.id);pthread_setname_np(pthread_self(),name);}   // named in the frame spike stats
     std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=thread.id;
     State fresh;fresh.esp=thread.stack+(4u<<20)-64;fresh.fs=thread.tib;fresh.load();
     try {

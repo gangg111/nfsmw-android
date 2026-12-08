@@ -262,11 +262,23 @@ static void publishPad(){
     const float axes[6]={state.leftX,state.leftY,state.leftTrigger-state.rightTrigger,state.rightX,state.rightY,0.f};
     setGuestPad(axes,state.buttons,state.hatX,state.hatY);
 }
+// The window's size from its view (GameActivity); the content rect is only the fallback until the
+// first layout: it leaves out the hidden navigation bar (Galaxy A22: 1542x630 of 1542x720), and a
+// 2.45:1 picture shown on the 2.22:1 surface looked stretched vertically.
+static std::atomic<uint32_t> viewWidth{0},viewHeight{0};
+extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeWindowSize(JNIEnv*,jclass,jint width,jint height){
+    viewWidth=uint32_t(width);viewHeight=uint32_t(height);
+}
+static void noteWindowSize(android_app* app){
+    unsigned w=viewWidth.load(),h=viewHeight.load();
+    if(!w||!h){w=unsigned(app->contentRect.right-app->contentRect.left);h=unsigned(app->contentRect.bottom-app->contentRect.top);}
+    noteGuestWindowSize(w,h);
+}
 static void onCommand(android_app* app, int32_t command) {
     auto& h = *static_cast<Host*>(app->userData);
     if (command == APP_CMD_RESUME) { h.resumed = true; h.failed = false; }
     if (command == APP_CMD_CONTENT_RECT_CHANGED || command == APP_CMD_WINDOW_RESIZED)
-        noteGuestWindowSize(unsigned(app->contentRect.right-app->contentRect.left),unsigned(app->contentRect.bottom-app->contentRect.top));
+        noteWindowSize(app);
     if (command == APP_CMD_PAUSE) { setGuestPaused(true);gamepad.releaseAll(setPadKey);clearGuestInput();h.resumed = false; h.renderer.stop();acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr); }
     if (command == APP_CMD_TERM_WINDOW || command == APP_CMD_WINDOW_RESIZED || command == APP_CMD_INIT_WINDOW) {
         setGuestPaused(true);h.renderer.stop(); h.failed = false;
@@ -462,16 +474,6 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_nfsmw_androidevolved_GameActivity_
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativePointer(JNIEnv*,jclass,jfloat x,jfloat y,jint phase){
     setGuestPointer(x,y,phase);
 }
-extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTypeText(JNIEnv* env,jclass,jstring value,jboolean replace){
-    if(!value)return;
-    const jchar* chars=env->GetStringChars(value,nullptr);if(!chars)return;
-    jsize length=env->GetStringLength(value);
-    std::vector<uint32_t> characters;if(replace==JNI_TRUE)characters.assign(40,8);
-    for(jsize i=0;i<length&&i<40;++i)if(chars[i]>=0x20&&chars[i]<0x7f)characters.push_back(chars[i]);
-    env->ReleaseStringChars(value,chars);
-    typeGuestText(characters);
-    __android_log_print(ANDROID_LOG_INFO,"NFSMW","Android text delivered to guest: %d characters",int(length));
-}
 // Direct typing from the system keyboard: printable ASCII and backspace (8), already filtered in Java;
 // 27 (Esc) comes from the overlay's X and cancels the game's text field.
 extern "C" JNIEXPORT void JNICALL Java_com_nfsmw_androidevolved_GameActivity_nativeTypeChars(JNIEnv* env,jclass,jintArray codes){
@@ -578,6 +580,7 @@ void android_main(android_app* app) {
         const bool active = host.resumed && app->window && !host.failed;
         int id = ALooper_pollOnce(active ? (d3d9RequestsSurface()?16:0) : -1, nullptr, &events, reinterpret_cast<void**>(&source));
         if (id >= 0 && source) source->process(app, source);
+        if(viewWidth.load())noteWindowSize(app);   // the view's layout can come after the window commands
         if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
         gamepad.setKeyEmulation(padKeyEmulation());gamepad.setPostRace(guestPostRaceMenu());gamepad.setIntro(guestRaceIntro());gamepad.refresh(guestDrivingControls(),setPadKey);
         if (app->destroyRequested) break;

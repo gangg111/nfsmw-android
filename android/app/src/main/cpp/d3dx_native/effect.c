@@ -25,6 +25,13 @@
 #include "d3dcompiler.h"
 #include "winternl.h"
 #include "wine/list.h"
+#if defined(D3DX_NATIVE) && defined(__ANDROID__) && defined(NFS_DIAGNOSTICS)
+/* Sections for a Perfetto system trace (see guest_trace.h in the port): one check when not tracing. */
+#include <android/trace.h>
+#define FX_TRACE(name, call) do { if (ATrace_isEnabled()) { ATrace_beginSection(name); call; ATrace_endSection(); } else { call; } } while (0)
+#else
+#define FX_TRACE(name, call) do { call; } while (0)
+#endif
 
 /* Constants for special INT/FLOAT conversation */
 #define INT_FLOAT_MULTI 255.0f
@@ -118,6 +125,11 @@ struct d3dx_state
     enum STATE_TYPE type;
     struct d3dx_parameter parameter;
     struct d3dx_parameter *referenced_param;
+#ifdef D3DX_NATIVE
+    /* An ST_FXLC state's expression has been evaluated at least once, so its
+     * value is current unless its inputs changed: see d3dx9_get_param_value_ptr(). */
+    BOOL fxlc_evaluated;
+#endif
 };
 
 struct d3dx_sampler
@@ -143,6 +155,11 @@ struct d3dx_pass
     unsigned int *commit_states;
     unsigned int commit_state_count;
     BOOL commit_states_built;
+    /* The effect's version counter right after this pass's states were last applied
+     * without an error, 0 if never. Every parameter change takes a new version from
+     * that counter (set_dirty), so while it still holds this value no parameter has
+     * changed and CommitChanges has nothing to do (d3dx_effect_CommitChanges). */
+    ULONG64 clean_version;
 #endif
 };
 
@@ -514,9 +531,19 @@ static struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3
 {
     struct d3dx_parameter *handle_param = (struct d3dx_parameter *)parameter;
 
+#ifdef D3DX_NATIVE
+    /* The magic has no NUL, so this equals the strncmp below; it compiles to one
+     * 32-bit compare instead of a libc call (0.75% of the render thread in an MW
+     * race on a Galaxy A22). A name handle points into guest memory, where the
+     * fourth byte is always readable. */
+    if (handle_param && !memcmp(handle_param->magic_string, parameter_magic_string,
+            sizeof(parameter_magic_string)))
+        return handle_param;
+#else
     if (handle_param && !strncmp(handle_param->magic_string, parameter_magic_string,
             sizeof(parameter_magic_string)))
         return handle_param;
+#endif
 
     return effect->flags & D3DXFX_LARGEADDRESSAWARE ? NULL : get_parameter_by_name(&effect->params, NULL, parameter);
 }
@@ -1223,11 +1250,36 @@ static HRESULT d3dx9_get_param_value_ptr(struct d3dx_pass *pass, struct d3dx_sta
                 /* We check with the update_version of the pass because the
                  * same preshader might be used by both the vertex and the
                  * pixel shader (that can happen e.g. for sampler states). */
+#ifdef D3DX_NATIVE
+                /* BeginPass (update_all) evaluated every expression again, the 296
+                 * FXLC states of NFSU2's effects included, although the value only
+                 * changes with the inputs: the same test CommitChanges uses. Every
+                 * application of a pass visits its FXLC states and evaluates the
+                 * dirty ones, so a clean one still holds the value of its inputs.
+                 * The state is still set on the device (update_all). */
+                if (update_all && state->fxlc_evaluated
+                        && !is_param_eval_input_dirty(param->param_eval, pass->update_version))
+                {
+                    *param_dirty = TRUE;
+                    return D3D_OK;
+                }
+                if (update_all || is_param_eval_input_dirty(param->param_eval, pass->update_version))
+                {
+                    HRESULT hr;
+
+                    *param_dirty = TRUE;
+                    FX_TRACE("fx expression", hr = d3dx_evaluate_parameter(param->param_eval, param, *param_value));
+                    if (SUCCEEDED(hr))
+                        state->fxlc_evaluated = TRUE;
+                    return hr;
+                }
+#else
                 if (update_all || is_param_eval_input_dirty(param->param_eval, pass->update_version))
                 {
                     *param_dirty = TRUE;
                     return d3dx_evaluate_parameter(param->param_eval, param, *param_value);
                 }
+#endif
                 else
                     return D3D_OK;
             }
@@ -1352,10 +1404,23 @@ static void set_dirty(struct d3dx_parameter *param)
         return;
 
     new_update_version = next_update_version(top_param->version_counter);
+#ifdef D3DX_NATIVE
+    /* Every sharer gets the version too (is_top_level_param_dirty reads only its own). */
+    top_param->update_version = new_update_version;
+    if ((shared_data = top_param->shared_data))
+    {
+        unsigned int i;
+
+        shared_data->update_version = new_update_version;
+        for (i = 0; i < shared_data->count; ++i)
+            shared_data->parameters[i]->update_version = new_update_version;
+    }
+#else
     if ((shared_data = top_param->shared_data))
         shared_data->update_version = new_update_version;
     else
         top_param->update_version = new_update_version;
+#endif
 }
 
 static void *param_get_data_and_dirtify(struct d3dx_effect *effect, struct d3dx_parameter *param,
@@ -1705,7 +1770,7 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
                     *(IDirect3DVertexShader9 **)param_value)))
                 ERR("Could not set vertex shader, hr %#lx.\n", hr);
             else if (*(IDirect3DVertexShader9 **)param_value)
-                hr = d3dx_set_shader_constants(effect, pass, param, TRUE, update_all || param_dirty);
+                FX_TRACE("fx vs constants", hr = d3dx_set_shader_constants(effect, pass, param, TRUE, update_all || param_dirty));
             return hr;
         case SC_PIXELSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DPixelShader9 **)param_value);
@@ -1714,7 +1779,7 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
                     *(IDirect3DPixelShader9 **)param_value)))
                 ERR("Could not set pixel shader, hr %#lx.\n", hr);
             else if (*(IDirect3DPixelShader9 **)param_value)
-                hr = d3dx_set_shader_constants(effect, pass, param, FALSE, update_all || param_dirty);
+                FX_TRACE("fx ps constants", hr = d3dx_set_shader_constants(effect, pass, param, FALSE, update_all || param_dirty));
             return hr;
         case SC_TRANSFORM:
             TRACE("%s, state %u.\n", state_table[state->operation].name, state->index);
@@ -1864,6 +1929,9 @@ states_done:
     effect->material_updated = FALSE;
 
     pass->update_version = new_update_version;
+#ifdef D3DX_NATIVE
+    pass->clean_version = SUCCEEDED(ret) ? *get_version_counter_ptr(effect) : 0;
+#endif
     return ret;
 }
 
@@ -1977,6 +2045,10 @@ static HRESULT d3dx_pool_sync_shared_parameter(struct d3dx_effect_pool *pool, st
 
     param->shared_data = &pool->shared_data[i];
     pool->shared_data[i].parameters[new_count - 1] = param;
+#ifdef D3DX_NATIVE
+    if (param->update_version < pool->shared_data[i].update_version)
+        param->update_version = pool->shared_data[i].update_version;
+#endif
 
     TRACE("name %s, parameter idx %u, new refcount %u.\n", debugstr_a(param->param.name), i,
             new_count);
@@ -4134,6 +4206,19 @@ static HRESULT WINAPI d3dx_effect_CommitChanges(ID3DXEffect *iface)
         return D3D_OK;
     }
 #ifdef D3DX_NATIVE
+    /* No parameter changed since the pass was applied: no state is dirty, so the
+     * commit would make no device call (a quarter of NFSMW's race commits). */
+    if (effect->active_pass->clean_version
+            && effect->active_pass->clean_version == *get_version_counter_ptr(effect))
+    {
+        if (d3dx_native_profile.enabled)
+        {
+            ++d3dx_native_profile.commits;
+            ++d3dx_native_profile.empty_commits;
+            ++d3dx_native_profile.skipped_commits;
+        }
+        return D3D_OK;
+    }
     if (d3dx_native_profile.enabled)
     {
         unsigned long long work = d3dx_native_profile.device_calls + d3dx_native_profile.preshader_runs;

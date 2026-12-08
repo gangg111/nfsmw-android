@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <map>
 #include <algorithm>
+#include <vector>
 
 // The guest's virtual address space, independent of host pointer values.
 // Reserve only: committed regions are explicitly made accessible on demand.
@@ -25,7 +26,30 @@ private:
     std::map<uint64_t,uint64_t> committed_;
     std::map<uint64_t,uint32_t> protection_;
     uint64_t page_=static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    // One bit per page: committed and readable / committed and writable. readable() is asked for
+    // every HUD field the widescreen code reads and in recomp hooks; two std::map lookups per call
+    // were 2.45% of the render thread in an MW race on a Galaxy A22 (simpleperf). The maps stay the
+    // source of truth; the bits are refreshed whenever commit() or protect() changes them.
+    unsigned pageShift_=unsigned(__builtin_ctzll(page_));
+    std::vector<uint64_t> readBits_=std::vector<uint64_t>(((size>>pageShift_)+63)/64),writeBits_=readBits_;
+    void refreshBits(uint64_t start,uint64_t end){
+        for(uint64_t page=start;page<end;page+=page_){
+            auto found=protection_.find(page);uint32_t value=found==protection_.end()?4:found->second;
+            uint64_t index=page>>pageShift_,bit=uint64_t{1}<<(index&63);
+            if(value==1||value==0x10)readBits_[index>>6]&=~bit;else readBits_[index>>6]|=bit;
+            if(value==4||value==8||value==0x40||value==0x80)writeBits_[index>>6]|=bit;else writeBits_[index>>6]&=~bit;
+        }
+    }
     bool accessible(uint32_t va,uint64_t bytes,bool write)const{
+        if(!bytes)return true;if(uint64_t(va)>=size||bytes>size-va)return false;
+        const uint64_t* bits=(write?writeBits_:readBits_).data();
+        for(uint64_t page=uint64_t(va)>>pageShift_,last=(uint64_t(va)+bytes-1)>>pageShift_;page<=last;++page)
+            if(!((bits[page>>6]>>(page&63))&1))return false;
+        return true;
+    }
+public:
+    // The map walk the bits replace; testGuestMemory() checks both agree.
+    bool accessibleSlow(uint32_t va,uint64_t bytes,bool write)const{
         if(!bytes)return true;if(uint64_t(va)>=size||bytes>size-va)return false;
         auto region=committed_.upper_bound(va);if(region==committed_.begin())return false;
         --region;if(uint64_t(va)+bytes>region->second)return false;
@@ -34,7 +58,6 @@ private:
             if(write?(value!=4&&value!=8&&value!=0x40&&value!=0x80):(value==1||value==0x10))return false;
         }return true;
     }
-public:
     GuestMemory() {
         base_ = mmap(nullptr, size_t(size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (base_ == MAP_FAILED) throw std::runtime_error("Guest address-space reservation failed");
@@ -59,6 +82,7 @@ public:
         auto old=protection_.find(start);uint32_t first=old==protection_.end()?4:old->second;
         if(mprotect(static_cast<unsigned char*>(base_)+start,end-start,native))return false;
         for(uint64_t page=start;page<end;page+=page_)protection_[page]=flags;
+        refreshBits(start,end);
         previous=first;return true;
     }
     void* address(uint32_t va, uint64_t bytes) const {
@@ -88,6 +112,7 @@ public:
         if(region!=committed_.begin()){auto previous=std::prev(region);if(previous->second>=start)region=previous;}
         while(region!=committed_.end()&&region->first<=mergedEnd){mergedStart=std::min(mergedStart,region->first);mergedEnd=std::max(mergedEnd,region->second);region=committed_.erase(region);}
         committed_.emplace(mergedStart,mergedEnd);
+        refreshBits(start,end);
     }
 };
 
@@ -105,4 +130,15 @@ inline void testGuestMemory() {
     try { mem.address(uint32_t(GuestMemory::size-1), 2); } catch (const std::out_of_range&) { rejected = true; }
     if (!rejected) throw std::runtime_error("Guest wraparound was accepted");
     if(mem.readable(0,1)||mem.readable(0x30000000,1)||!mem.readable(0x400000,4)||mem.readable(uint32_t(GuestMemory::size-1),2))throw std::runtime_error("Guest committed range validation failed");
+    // The page bits against the map walk: a committed run with no-access, execute-only, read-only
+    // and read-write pages, a neighbour committed after the protections, and an uncommitted gap.
+    const uint32_t page=uint32_t(sysconf(_SC_PAGESIZE)),run=0x01000000u;uint32_t previous=0;
+    mem.commit(run,8*page);
+    if(!mem.protect(run+page,page,1,previous)||!mem.protect(run+2*page,page,0x10,previous)||!mem.protect(run+3*page,2*page,2,previous)||!mem.protect(run+5*page,page,0x40,previous))
+        throw std::runtime_error("Guest protection self-check failed");
+    mem.commit(run+4*page+16,4*page);   // overlaps the read-only page: its protection must stay
+    for(uint32_t va=run-page;va<run+10*page;va+=page/4)for(uint64_t bytes:{uint64_t{1},uint64_t{4},uint64_t{page},uint64_t{3}*page})
+        for(bool write:{false,true})
+            if((write?mem.writable(va,bytes):mem.readable(va,bytes))!=mem.accessibleSlow(va,bytes,write))
+                throw std::runtime_error("Guest page bits disagree with the committed map");
 }

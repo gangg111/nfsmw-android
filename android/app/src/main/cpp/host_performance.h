@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 inline long readCpuValue(unsigned cpu,const char* file){
     char path[96];std::snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%u/%s",cpu,file);
@@ -51,11 +52,45 @@ inline const cpu_set_t& performanceCores(CorePolicy* policy=nullptr){
     if(policy)*policy=chosenPolicy;
     return set;
 }
+// The render thread (the one presenting) on the cores of the highest capacity only, when there
+// are at least two of them and they are not all the cores. It needs 20-27 ms of CPU a frame in a
+// race, and on a Galaxy Z Fold7 (capacities 765x6, 1024x2: all eight count as fast above, so no
+// affinity) about half of its late frames ran on the 765 cores at 2.2-3.1 GHz (game.log, December
+// 2026). With a single top core nothing is pinned: other threads could take that core from it.
+inline void stayOnFastestCores(){
+    static const cpu_set_t set=[]{
+        constexpr unsigned maximum=32;long speed[maximum];unsigned online=0,count=0;long fastest=0;
+        const char* file="cpu_capacity";
+        if(readCpuValue(0,file)<=0)file="cpufreq/cpuinfo_max_freq";
+        for(unsigned cpu=0;cpu<maximum;++cpu){speed[cpu]=readCpuValue(cpu,file);if(speed[cpu]>0){++online;fastest=std::max(fastest,speed[cpu]);}}
+        cpu_set_t chosen;CPU_ZERO(&chosen);
+        for(unsigned cpu=0;cpu<maximum;++cpu)if(speed[cpu]>0&&speed[cpu]==fastest){CPU_SET(cpu,&chosen);++count;}
+        if(count<2||count>=online)CPU_ZERO(&chosen);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Render thread: %u of %u cores at the top %s %ld; %s",count,online,file,fastest,
+            CPU_COUNT(&chosen)?"pinned to them":"not pinned");
+        return chosen;
+    }();
+    if(CPU_COUNT(&set)&&sched_setaffinity(0,sizeof set,&set))
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSMW","Render thread affinity refused: errno %d",errno);
+}
 inline void stayOnPerformanceCores(bool mainThread=false){
     CorePolicy policy=CorePolicy::none;const cpu_set_t& set=performanceCores(&policy);
     bool pin=policy==CorePolicy::allThreads||(policy==CorePolicy::mainThread&&mainThread);
     if(pin&&sched_setaffinity(0,sizeof set,&set))
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSMW","Guest thread affinity refused: errno %d",errno);
+}
+
+// Android's thermal status: 0 none, 1 light, 2 moderate (cores capped), ... 6 shutdown; -1 when
+// unknown (AThermal is API 30, looked up at run time since this APK starts at API 29).
+inline int androidThermalStatus(){
+    using Status=int(*)(void*);
+    static const std::pair<void*,Status> api=[]{
+        void* library=dlopen("libandroid.so",RTLD_NOW|RTLD_LOCAL);
+        auto acquire=library?reinterpret_cast<void*(*)()>(dlsym(library,"AThermal_acquireManager")):nullptr;
+        auto status=library?reinterpret_cast<Status>(dlsym(library,"AThermal_getCurrentThermalStatus")):nullptr;
+        return std::pair<void*,Status>(acquire&&status?acquire():nullptr,status);
+    }();
+    return api.first?api.second(api.first):-1;
 }
 
 // APerformanceHint is API 33 in the NDK headers' sense; this APK starts at API 29.
@@ -66,7 +101,12 @@ class FrameWorkHint {
     Session* session_=nullptr;
     bool tried_=false;
 public:
+    // Off, as in the U2 port: with the session the render thread's 4.47 GHz core stayed at 1.40 GHz
+    // in 26 of 32 slow frames (U2 test 12, Galaxy Z Fold7), and in the Mario Wonder port it held the
+    // GPU at its lowest clock. The render thread keeps its core busy itself (spinWait, guest_runtime.cpp).
+    static constexpr bool enabled=false;
     void reportFrame(int64_t workNanoseconds,int64_t targetNanoseconds){
+        if(!enabled)return;
         if(!tried_){
             tried_=true;
             void* library=dlopen("libandroid.so",RTLD_NOW|RTLD_LOCAL);
