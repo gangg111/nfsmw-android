@@ -1148,6 +1148,7 @@ void setGuestPaused(bool paused) {
     // closed. Pause the output with the guest and restart it on resume.
     bool previous=guestPaused.exchange(paused);
     if(paused)gpuTurbo.release();   // the KGSL property is device-wide and outlives the app
+    std::lock_guard<std::mutex> soundLock(soundStreamMutex);
     if(previous!=paused&&soundStream){
         aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
         if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
